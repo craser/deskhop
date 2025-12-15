@@ -100,7 +100,7 @@ void tud_umount_cb(void) {
 void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
     uint8_t itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
 
-    if (dev_addr >= MAX_DEVICES || instance > MAX_INTERFACES)
+    if (dev_addr > MAX_DEVICES || instance >= MAX_INTERFACES)
         return;
 
     hid_interface_t *iface = &global_state.iface[dev_addr-1][instance];
@@ -122,7 +122,7 @@ void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
 void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_report, uint16_t desc_len) {
     uint8_t itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
 
-    if (dev_addr >= MAX_DEVICES || instance > MAX_INTERFACES)
+    if (dev_addr > MAX_DEVICES || instance >= MAX_INTERFACES)
         return;
 
     /* Get interface information */
@@ -179,7 +179,7 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_re
 void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *report, uint16_t len) {
     uint8_t const itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
 
-    if (dev_addr >= MAX_DEVICES || instance > MAX_INTERFACES)
+    if (dev_addr > MAX_DEVICES || instance >= MAX_INTERFACES)
         return;
 
     hid_interface_t *iface = &global_state.iface[dev_addr-1][instance];
@@ -242,7 +242,7 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
 
 /* Set protocol in a callback. This is tied to an interface, not a specific report ID */
 void tuh_hid_set_protocol_complete_cb(uint8_t dev_addr, uint8_t idx, uint8_t protocol) {
-    if (dev_addr >= MAX_DEVICES || idx > MAX_INTERFACES)
+    if (dev_addr > MAX_DEVICES || idx >= MAX_INTERFACES)
         return;
 
     hid_interface_t *iface = &global_state.iface[dev_addr-1][idx];

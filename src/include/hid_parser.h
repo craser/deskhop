@@ -20,7 +20,7 @@
 #define HID_DEFAULT_NUM_COLLECTIONS 16
 #define HID_MAX_USAGES              128
 #define MAX_CC_BUTTONS              16
-#define MAX_DEVICES                 3
+#define MAX_DEVICES                 9  // Increased from 3 to support USB hubs (4 direct + 1 hub + 4 hub ports)
 #define MAX_INTERFACES              6
 #define MAX_KEYS                    32
 #define MAX_REPORTS                 24
