@@ -186,9 +186,24 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_re
     tuh_hid_receive_report(dev_addr, instance);
 }
 
+#ifdef DH_DEBUG
+static void debug_print_report(uint8_t dev_addr, const uint8_t *report, uint16_t len) {
+    DEBUG_HID("Report[%d] len=%d: ", dev_addr, len);
+    for (int i = 0; i < len && i < 16; i++) {
+        printf("%02x ", report[i]);
+    }
+    if (len > 16) printf("...");
+    printf("\n");
+}
+#endif
+
 /* Invoked when received report from device via interrupt endpoint */
 void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *report, uint16_t len) {
     uint8_t const itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
+
+#ifdef DH_DEBUG
+    debug_print_report(dev_addr, report, len);
+#endif
 
     if (dev_addr > MAX_DEVICES || instance >= MAX_INTERFACES)
         return;
