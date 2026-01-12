@@ -57,3 +57,17 @@
 #include <pico/multicore.h>
 #include <pico/stdlib.h>
 #include <pico/unique_id.h>
+
+/* Debug logging macros - only active when DH_DEBUG is defined */
+#ifdef DH_DEBUG
+    #include <stdio.h>
+    #define DEBUG_LOG(fmt, ...) printf("[%lu] " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
+    #define DEBUG_USB(fmt, ...) printf("[%lu] USB: " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
+    #define DEBUG_HID(fmt, ...) printf("[%lu] HID: " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
+    #define DEBUG_STATE(fmt, ...) printf("[%lu] STATE: " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
+#else
+    #define DEBUG_LOG(fmt, ...)
+    #define DEBUG_USB(fmt, ...)
+    #define DEBUG_HID(fmt, ...)
+    #define DEBUG_STATE(fmt, ...)
+#endif
