@@ -100,6 +100,11 @@ void tud_umount_cb(void) {
 void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
     uint8_t itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
 
+    DEBUG_USB("Device unmounted addr=%d instance=%d proto=%s",
+              dev_addr, instance,
+              itf_protocol == HID_ITF_PROTOCOL_KEYBOARD ? "KEYBOARD" :
+              itf_protocol == HID_ITF_PROTOCOL_MOUSE ? "MOUSE" : "OTHER");
+
     if (dev_addr > MAX_DEVICES || instance >= MAX_INTERFACES)
         return;
 
@@ -121,6 +126,12 @@ void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
 
 void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_report, uint16_t desc_len) {
     uint8_t itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
+
+    DEBUG_USB("Device mounted addr=%d instance=%d proto=%s desc_len=%d",
+              dev_addr, instance,
+              itf_protocol == HID_ITF_PROTOCOL_KEYBOARD ? "KEYBOARD" :
+              itf_protocol == HID_ITF_PROTOCOL_MOUSE ? "MOUSE" : "OTHER",
+              desc_len);
 
     if (dev_addr > MAX_DEVICES || instance >= MAX_INTERFACES)
         return;
