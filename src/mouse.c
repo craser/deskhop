@@ -18,11 +18,15 @@
 
 /* Check if our upcoming mouse movement would result in having to switch outputs */
 enum screen_pos_e is_screen_switch_needed(int position, int offset) {
-    if (position + offset < MIN_SCREEN_COORD - global_state.config.jump_threshold)
+    if (position + offset < MIN_SCREEN_COORD - global_state.config.jump_threshold) {
+        DEBUG_STATE("Mouse at LEFT edge, switching output");
         return LEFT;
+    }
 
-    if (position + offset > MAX_SCREEN_COORD + global_state.config.jump_threshold)
+    if (position + offset > MAX_SCREEN_COORD + global_state.config.jump_threshold) {
+        DEBUG_STATE("Mouse at RIGHT edge, switching output");
         return RIGHT;
+    }
 
     return NONE;
 }
@@ -323,6 +327,9 @@ void process_mouse_report(uint8_t *raw_report, int len, uint8_t itf, hid_interfa
 
     /* Interpret the mouse HID report, extract and save values we need. */
     extract_report_values(raw_report, len, state, &values, iface);
+
+    DEBUG_HID("Mouse: dx=%d dy=%d buttons=0x%02x",
+              values.move_x, values.move_y, values.buttons);
 
     /* Calculate and update mouse pointer movement. */
     enum screen_pos_e switch_direction = update_mouse_position(state, &values);
