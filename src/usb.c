@@ -247,6 +247,11 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
         device_idx = (dev_addr - 1) % (MAX_DEVICES - 1);
     }
 
+    DEBUG_HID("Device addr=%d assigned device_idx=%d proto=%s",
+              dev_addr, device_idx,
+              itf_protocol == HID_ITF_PROTOCOL_KEYBOARD ? "KBD" :
+              itf_protocol == HID_ITF_PROTOCOL_MOUSE ? "MOUSE" : "OTHER");
+
     if (iface->uses_report_id || itf_protocol == HID_ITF_PROTOCOL_NONE) {
         uint8_t report_id = 0;
 
