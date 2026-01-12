@@ -62,10 +62,11 @@
 #ifdef DH_DEBUG
     #include <stdio.h>
     #include <inttypes.h>
-    #define DEBUG_LOG(fmt, ...) printf("[%" PRIu64 "] " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
-    #define DEBUG_USB(fmt, ...) printf("[%" PRIu64 "] USB: " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
-    #define DEBUG_HID(fmt, ...) printf("[%" PRIu64 "] HID: " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
-    #define DEBUG_STATE(fmt, ...) printf("[%" PRIu64 "] STATE: " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
+    extern int dh_debug_printf(const char *format, ...);
+    #define DEBUG_LOG(fmt, ...) dh_debug_printf("[%" PRIu64 "] " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
+    #define DEBUG_USB(fmt, ...) dh_debug_printf("[%" PRIu64 "] USB: " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
+    #define DEBUG_HID(fmt, ...) dh_debug_printf("[%" PRIu64 "] HID: " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
+    #define DEBUG_STATE(fmt, ...) dh_debug_printf("[%" PRIu64 "] STATE: " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
 #else
     #define DEBUG_LOG(fmt, ...)
     #define DEBUG_USB(fmt, ...)
