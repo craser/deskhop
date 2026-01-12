@@ -98,6 +98,62 @@ _Note_ - This is not an actual generic USB drive, you can't use it to copy files
 
 **Option 2** - Using the ROM bootloader - hold the on-board button while connecting each Pico and copy the uf2 to the flash drive that appears. Images later than 0.6 support holding the button without having to fiddle around the power supply, but the "hold button while plugging" should always work, regardless of device state.
 
+## Development Workflow (Debug Mode)
+
+For faster development cycles with real-time debug logging:
+
+### Prerequisites
+- Docker and docker-compose installed
+- DeskHop connected via USB
+
+### Quick Start
+
+1. **Build and flash debug firmware:**
+   ```bash
+   ./scripts/flash-debug.sh
+   ```
+
+2. **When prompted, press config mode hotkey:**
+   ```
+   Left Ctrl + Right Shift + C + O
+   ```
+
+3. **Watch debug logs in real-time:**
+   - USB device events (mount/unmount, enumeration)
+   - HID reports (raw bytes and parsed values)
+   - State changes (output switching, config mode)
+   - Mouse movements and edge detection
+
+4. **Exit serial console:**
+   ```
+   Ctrl+A then K
+   ```
+
+### Manual Steps
+
+If you want to build and flash separately:
+
+```bash
+# Build debug firmware
+./scripts/build-debug.sh
+
+# Flash manually (enter config mode first)
+cp build/deskhop.uf2 /Volumes/DESKHOP/
+
+# Connect to serial
+screen /dev/cu.usbmodem* 115200
+```
+
+### Debug Output Example
+
+```
+[1234] USB: Device mounted addr=6 proto=KEYBOARD
+[1235] HID: Report[6] len=8: 00 00 04 00 00 00 00 00
+[1236] HID: Device addr=6 assigned device_idx=0 proto=KBD
+[2100] STATE: Output switched to B
+[2150] HID: Mouse: dx=5 dy=-3 buttons=0x00
+```
+
 ## Misc features
 
 ### Mouse slowdown
