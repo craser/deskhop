@@ -115,8 +115,10 @@ bool is_config_mode_active(device_t *state) {
                       watchdog_hw->scratch[6] == MAGIC_WORD_2);
 
     /* Remove, so next reboot it's no longer active */
-    if (is_active)
+    if (is_active) {
+        DEBUG_STATE("Config mode ACTIVE");
         watchdog_hw->scratch[5] = 0;
+    }
 
     reset_config_timer(state);
 
