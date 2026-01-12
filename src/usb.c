@@ -124,6 +124,16 @@ void tuh_hid_umount_cb(uint8_t dev_addr, uint8_t instance) {
     memset(iface, 0, sizeof(hid_interface_t));
 }
 
+/* General USB device mount callback - catches ALL devices, not just HID */
+void tuh_mount_cb(uint8_t dev_addr) {
+    DEBUG_USB("GENERAL: Device mounted at address %d", dev_addr);
+}
+
+/* General USB device unmount callback */
+void tuh_umount_cb(uint8_t dev_addr) {
+    DEBUG_USB("GENERAL: Device unmounted from address %d", dev_addr);
+}
+
 void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_report, uint16_t desc_len) {
     uint8_t itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
 
