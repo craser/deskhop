@@ -8,7 +8,7 @@ rm -rf build
 mkdir -p build
 
 # Build with DH_DEBUG flag using docker
-docker-compose -f misc/docker.yml run --rm build_container bash -c "\
+docker-compose -f misc/docker.yml run --rm build_container sh -c "\
   cmake -S . -B build -DDH_DEBUG=ON && \
   cmake --build build"
 
