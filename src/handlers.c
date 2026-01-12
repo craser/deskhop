@@ -22,6 +22,7 @@ void output_toggle_hotkey_handler(device_t *state, hid_keyboard_report_t *report
         return;
 
     state->active_output ^= 1;
+    DEBUG_STATE("Output switched to %c", state->active_output ? 'B' : 'A');
     set_active_output(state, state->active_output);
 };
 
@@ -53,11 +54,13 @@ void screen_border_hotkey_handler(device_t *state, hid_keyboard_report_t *report
 
 /* This key combo puts board A in firmware upgrade mode */
 void fw_upgrade_hotkey_handler_A(device_t *state, hid_keyboard_report_t *report) {
+    DEBUG_STATE("Firmware upgrade mode activated for board A");
     reset_usb_boot(1 << PICO_DEFAULT_LED_PIN, 0);
 };
 
 /* This key combo puts board B in firmware upgrade mode */
 void fw_upgrade_hotkey_handler_B(device_t *state, hid_keyboard_report_t *report) {
+    DEBUG_STATE("Firmware upgrade mode activated for board B");
     send_value(ENABLE, FIRMWARE_UPGRADE_MSG);
 };
 
@@ -133,6 +136,7 @@ void disable_screensaver_hotkey_handler(device_t *state, hid_keyboard_report_t *
 
 /* Put the device into a special configuration mode */
 void config_enable_hotkey_handler(device_t *state, hid_keyboard_report_t *report) {
+    DEBUG_STATE("Config mode hotkey detected");
     /* If config mode is already active, skip this and reboot to return to normal mode */
     if (!state->config_mode_active) {
         watchdog_hw->scratch[5] = MAGIC_WORD_1;
