@@ -115,7 +115,8 @@ target_compile_definitions(${binary}
 
 ## Support building a debug version
 if (DH_DEBUG)
-  add_definitions(-DDH_DEBUG)  
+  add_definitions(-DDH_DEBUG)
+  message(STATUS "DEBUG BUILD ENABLED - CDC serial logging active")
 endif()
   
 target_include_directories(${binary} PUBLIC ${COMMON_INCLUDES})
