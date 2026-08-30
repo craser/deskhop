@@ -25,11 +25,26 @@
 
 /* Replies share the log ring so that ordering between a command's reply and
    surrounding log lines is preserved. Framing keeps them distinguishable:
-   replies are <ok ...> / <err ...>, dumps are <begin X> ... <end X>. */
+   replies are <ok ...> / <err ...>, dumps are <begin X> ... <end X>.
+
+   Buffer is capped below dh_debug_printf's own 256-byte buffer: ctrl_reply
+   hands "%s\n" to dh_debug_printf, which reformats it into a second
+   256-byte buffer. A reply at or past that length would lose its trailing
+   newline there and merge with whatever comes next, which breaks framing
+   for a line-oriented parser. Nothing today comes close to 200 bytes, but
+   keeping this buffer smaller than dh_debug_printf's keeps that failure
+   mode unreachable rather than merely unlikely.
+
+   Note: dh_debug_printf's return value (i.e. log_ring_write's) is not
+   checked here. If the ring is saturated the write is dropped; the drop
+   is atomic, LOST: is reported out of band by dh_log_drain, and the
+   command's handler has already run by the time ctrl_reply is called, so
+   the command still takes effect even if its reply does not make it out.
+   That is intentional, not an oversight - see dh_log_drain in utils.c. */
 void ctrl_reply(const char *fmt, ...) {
     va_list args;
     va_start(args, fmt);
-    char buffer[256];
+    char buffer[200];
     int  n = vsnprintf(buffer, sizeof(buffer), fmt, args);
     va_end(args);
 
@@ -59,6 +74,10 @@ static void cmd_config(device_t *state, int argc, char **argv) {
         watchdog_hw->scratch[5] = MAGIC_WORD_1;
         watchdog_hw->scratch[6] = MAGIC_WORD_2;
     }
+    /* Mirror config_enable_hotkey_handler fully: nothing is necessarily
+       held over CDC, but if a key IS down when this command arrives,
+       leaving it held would carry a stuck key across the reboot. */
+    release_all_keys(state);
     ctrl_reply("<ok config rebooting>");
     state->reboot_requested = true;
 }
@@ -70,7 +89,21 @@ static void cmd_reboot(device_t *state, int argc, char **argv) {
 
 static void cmd_bootsel(device_t *state, int argc, char **argv) {
     ctrl_reply("<ok bootsel>");
-    dh_log_drain(); /* push the reply out before we vanish */
+
+    /* dh_log_drain() only queues the IN transfer with tud_cdc_n_write();
+       the bytes actually move the next time the host polls the endpoint,
+       which requires tud_task() to run. reset_usb_boot() below executes
+       on the very next instruction and resets the USB block, so without
+       giving the stack a chance to service that poll, the reply never
+       leaves the device. Spin for a bounded few milliseconds servicing
+       both, then go - bounded so a host that never polls can't wedge us
+       here forever. */
+    uint64_t deadline = time_us_64() + 5000;
+    while (time_us_64() < deadline) {
+        tud_task();
+        dh_log_drain();
+    }
+
     reset_usb_boot(1 << PICO_DEFAULT_LED_PIN, 0);
 }
 
@@ -151,12 +184,28 @@ static void dispatch(device_t *state, char *line) {
     ctrl_reply("<err unknown command %s>", argv[0]);
 }
 
+static char line[CTRL_MAX_LINE];
+static int  len = 0;
+
+/* True from the point a line overflows CTRL_MAX_LINE until the next
+   newline. While set, every byte up to and including that newline is
+   thrown away rather than accumulated into a fresh, shorter buffer -
+   see control_task for why that distinction matters. */
+static bool discarding = false;
+
+/* Zeroes the in-progress command line. Call whenever the CDC connection
+   drops: without this, host A can type a partial line (e.g. "boot") and
+   disconnect before pressing enter, and host B connecting afterward and
+   typing "sel\n" would complete host A's line and trigger the bootloader -
+   a command neither session actually typed. */
+void control_reset(void) {
+    len        = 0;
+    discarding = false;
+}
+
 /* Reads the CDC OUT endpoint, which the descriptor has always advertised but
    nothing ever read. Core0 only. */
 void control_task(device_t *state) {
-    static char line[CTRL_MAX_LINE];
-    static int  len = 0;
-
     if (!tud_cdc_n_available(0))
         return;
 
@@ -167,7 +216,11 @@ void control_task(device_t *state) {
             break;
 
         if (c == '\n' || c == '\r') {
-            if (len > 0) {
+            if (discarding) {
+                ctrl_reply("<err line too long>");
+                discarding = false;
+                len        = 0;
+            } else if (len > 0) {
                 line[len] = '\0';
                 dispatch(state, line);
                 len = 0;
@@ -175,11 +228,17 @@ void control_task(device_t *state) {
             continue;
         }
 
-        /* Overlong lines are discarded rather than silently truncated into a
-           different, valid command. */
+        if (discarding)
+            continue;
+
+        /* Overlong lines are discarded in full, not truncated into a
+           shorter, different, valid command: resetting len here (instead
+           of just entering the discarding state) would let bytes past the
+           64th start filling a fresh buffer, so e.g. 64 garbage bytes
+           followed by "bootsel\n" would still dispatch bootsel. */
         if (len >= CTRL_MAX_LINE - 1) {
-            len = 0;
-            ctrl_reply("<err line too long>");
+            discarding = true;
+            len        = 0;
             continue;
         }
 
@@ -187,10 +246,36 @@ void control_task(device_t *state) {
     }
 }
 
-/* Standard RP2040 convention: host opens the port at 1200 baud to request
-   the bootloader. Survives a wedged command parser. */
+/* Standard RP2040 "1200 bps touch" convention: host opens the port at 1200
+   baud, then drops DTR, to request the bootloader. This survives a wedged
+   command parser.
+
+   Baud alone is NOT sufficient to act on: this device owns the user's
+   keyboard and mouse, and plenty of ordinary, non-hostile host activity
+   opens a serial port at 1200 baud without meaning "reboot into BOOTSEL" -
+   Linux ModemManager probing a freshly-enumerated ttyACM, a stray `stty`,
+   an over-eager IDE or serial monitor auto-detecting ports. If any of those
+   alone could drop the board into the ROM bootloader, the user could lose
+   their only keyboard with no way to recover. The actual Arduino/RP2040
+   convention pairs the baud rate with the host then closing the port
+   (DTR low), so we require both: remember the requested rate here, and
+   only act on it in tud_cdc_line_state_cb once DTR goes false. */
+static uint32_t _requested_baud = 0;
+
 void tud_cdc_line_coding_cb(uint8_t itf, cdc_line_coding_t const *coding) {
-    if (coding->bit_rate == 1200)
+    if (itf != 0)
+        return;
+
+    _requested_baud = coding->bit_rate;
+}
+
+void tud_cdc_line_state_cb(uint8_t itf, bool dtr, bool rts) {
+    (void)rts;
+
+    if (itf != 0)
+        return;
+
+    if (_requested_baud == 1200 && !dtr)
         reset_usb_boot(1 << PICO_DEFAULT_LED_PIN, 0);
 }
 

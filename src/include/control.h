@@ -28,4 +28,9 @@ int ctrl_split(char *line, char **argv, int max_argv);
 
 void control_task(device_t *state);
 void ctrl_reply(const char *fmt, ...);
+
+/* Zeroes the in-progress command line state. Call on CDC disconnect so a
+   partial line typed by one host session cannot be completed by a
+   different session that connects afterward. */
+void control_reset(void);
 #endif

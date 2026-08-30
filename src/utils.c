@@ -227,6 +227,15 @@ static log_ring_t _log_rings[2];
    sustained output on one ring can never starve the other. */
 static uint8_t _drain_turn = 0;
 
+/* Ring index we are mid-line on (last chunk written did not end in '\n'),
+   or -1 if neither ring is mid-line. While set, only that ring is served -
+   see dh_log_drain. Without this, a core1 log line longer than 64 bytes
+   (dh_debug_printf allows up to 256) could be interrupted mid-write by a
+   chunk from core0's ring, e.g. a control-channel "<ok pong>" reply landing
+   inside a "HID:" line - which defeats line-oriented framing for a host
+   parser. */
+static int _drain_locked = -1;
+
 void dh_log_init(void) {
     for (int i = 0; i < 2; i++)
         log_ring_init(&_log_rings[i], _log_storage[i], DH_LOG_RING_SIZE);
@@ -318,8 +327,16 @@ void dh_log_drain(void) {
     if (!tud_cdc_n_connected(0))
         return;
 
+    int first = (_drain_locked >= 0) ? _drain_locked : (_drain_turn & 1);
+
     for (int n = 0; n < 2; n++) {
-        int i = (_drain_turn + n) & 1;
+        int i = (first + n) & 1;
+
+        /* Mid-line on the other ring: leave it alone until the lock
+           clears, rather than interleaving a chunk from this ring into
+           the middle of that line. */
+        if (_drain_locked >= 0 && i != _drain_locked)
+            break;
 
         uint32_t dropped = log_ring_take_dropped(&_log_rings[i]);
 
@@ -357,8 +374,22 @@ void dh_log_drain(void) {
         uint32_t want = (space < sizeof(chunk)) ? space : sizeof(chunk);
         uint32_t got  = log_ring_read(&_log_rings[i], chunk, want);
 
-        if (got)
+        if (got) {
             tud_cdc_n_write(0, chunk, got);
+
+            if (chunk[got - 1] != '\n') {
+                /* Line continues past this chunk: stay locked to this ring
+                   and stop for this pass. The next dh_log_drain() call will
+                   pick up right where this one left off, on the same ring,
+                   so a long line is emitted correctly across several
+                   passes. */
+                _drain_locked = i;
+                tud_cdc_n_write_flush(0);
+                return;
+            }
+
+            _drain_locked = -1;
+        }
     }
 
     _drain_turn ^= 1;

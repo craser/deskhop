@@ -10,6 +10,7 @@
  */
 
 #include "main.h"
+#include "control.h"
 
 /* ================================================== *
  * ===========  TinyUSB Device Callbacks  =========== *
@@ -91,6 +92,13 @@ void tud_mount_cb(void) {
 /* Invoked when device is unmounted */
 void tud_umount_cb(void) {
     global_state.tud_connected = false;
+
+#ifdef DH_DEBUG
+    /* Without this, a partial command line typed by one CDC host session
+       could be completed by whatever host connects next - see control_reset
+       in control.c. */
+    control_reset();
+#endif
 }
 
 /* ================================================== *
