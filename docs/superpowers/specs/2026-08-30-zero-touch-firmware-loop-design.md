@@ -193,9 +193,21 @@ workflow like this decays.
 Board identification uses the device VID/PID -- `2e8a:107c` in normal mode and
 `1209:c000` in config mode, where the MSC drive appears -- combined with the
 Pico unique board ID reported as the USB serial
-(`src/usb_descriptors.c:125-128`). Each board therefore has a stable,
-distinguishable `/dev/cu.usbmodem*` path. Role is confirmed by `whoami` rather
-than assumed from the path.
+(`src/usb_descriptors.c:125-128`).
+
+Note that the tty path is **not** derived from the serial. Measured on the
+development Mac with both boards attached, the two boards report distinct
+serials (`E6636825933CA036`, `E6636825933D5032`) but appear as
+`/dev/cu.usbmodem1104` and `/dev/cu.usbmodem3104` -- names derived from the
+USB `locationID`, which describes the physical port. Moving a cable to a
+different port changes the path. `dhctl` therefore resolves paths by walking
+the `ioreg` tree, pairing each DeskHop node's `USB Serial Number` with the
+`IOCalloutDevice` of the `IOSerialBSDClient` in its subtree, and never by
+pattern-matching a serial into a filename.
+
+Board role is then confirmed by `whoami` rather than inferred from either the
+path or the serial, so that a swapped cable cannot silently flash the wrong
+board.
 
 Logs are written to `logs/<timestamp>-<name>/board-a.log`, `board-b.log`, and
 a `session.json` recording git SHA, build ID, active categories, and commands
