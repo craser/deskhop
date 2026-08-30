@@ -3,5 +3,6 @@ build
 .idea/
 logs
 build_debug
+build_rel
 .claude
 tests/test_log_ring

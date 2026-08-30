@@ -215,19 +215,76 @@ bool validate_packet(uart_packet_t *packet) {
  * ================================================== */
 #ifdef DH_DEBUG
 
+#include "log_ring.h"
+#include "pico/multicore.h"
+
+#define DH_LOG_RING_SIZE 4096
+
+static uint8_t   _log_storage[2][DH_LOG_RING_SIZE];
+static log_ring_t _log_rings[2];
+
+void dh_log_init(void) {
+    for (int i = 0; i < 2; i++)
+        log_ring_init(&_log_rings[i], _log_storage[i], DH_LOG_RING_SIZE);
+}
+
+/* Formats into a stack buffer and hands the bytes to this core's ring.
+   Deliberately touches no TinyUSB state: only core0 may do that, and this
+   is called from both cores. Never blocks. */
 int dh_debug_printf(const char *format, ...) {
     va_list args;
     va_start(args, format);
-    char buffer[512];
+    char buffer[256];
 
-    int string_len = vsnprintf(buffer, 512, format, args);
-
-    tud_cdc_n_write(0, buffer, string_len);
-    tud_cdc_write_flush();
-
+    int string_len = vsnprintf(buffer, sizeof(buffer), format, args);
     va_end(args);
+
+    if (string_len <= 0)
+        return 0;
+
+    /* vsnprintf returns the length it *would* have written; clamp it. */
+    if ((size_t)string_len > sizeof(buffer) - 1)
+        string_len = sizeof(buffer) - 1;
+
+    log_ring_write(&_log_rings[get_core_num()], (const uint8_t *)buffer, string_len);
+
     return string_len;
 }
+
+/* Drains both rings into the CDC endpoint. Runs on core0 only. */
+void dh_log_drain(void) {
+    if (!tud_cdc_n_connected(0))
+        return;
+
+    for (int i = 0; i < 2; i++) {
+        uint32_t dropped = log_ring_take_dropped(&_log_rings[i]);
+
+        if (dropped) {
+            char note[64];
+            int  n = snprintf(note, sizeof(note), "[%" PRIu64 "] LOST: %lu bytes (core%d)\n",
+                              time_us_64() / 1000, (unsigned long)dropped, i);
+            /* If even this does not fit, fold it back into the counter so the
+               loss is reported later rather than forgotten. */
+            if (log_ring_write(&_log_rings[i], (const uint8_t *)note, n) == 0)
+                _log_rings[i].dropped += dropped;
+        }
+
+        uint32_t space = tud_cdc_n_write_available(0);
+
+        if (space == 0)
+            return;
+
+        uint8_t  chunk[64];
+        uint32_t want = (space < sizeof(chunk)) ? space : sizeof(chunk);
+        uint32_t got  = log_ring_read(&_log_rings[i], chunk, want);
+
+        if (got)
+            tud_cdc_n_write(0, chunk, got);
+    }
+
+    tud_cdc_n_write_flush(0);
+}
+
 #else
 
 int dh_debug_printf(const char *format, ...) {

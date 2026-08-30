@@ -63,6 +63,8 @@
     #include <stdio.h>
     #include <inttypes.h>
     extern int dh_debug_printf(const char *format, ...);
+    extern void dh_log_init(void);
+    extern void dh_log_drain(void);
     #define DEBUG_LOG(fmt, ...) dh_debug_printf("[%" PRIu64 "] " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
     #define DEBUG_USB(fmt, ...) dh_debug_printf("[%" PRIu64 "] USB: " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
     #define DEBUG_HID(fmt, ...) dh_debug_printf("[%" PRIu64 "] HID: " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
