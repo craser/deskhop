@@ -234,7 +234,7 @@ void dh_log_init(void) {
 
 /* Quiet by default: USB and STATE are low-volume and almost always wanted.
    HIDIN in particular is a firehose and is opt-in. */
-static uint32_t _log_mask = DH_LOG_USB | DH_LOG_STATE;
+static volatile uint32_t _log_mask = DH_LOG_USB | DH_LOG_STATE;
 
 static const struct {
     const char *name;

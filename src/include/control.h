@@ -17,3 +17,15 @@
 
 /* Splits line in place into at most max_argv tokens. Returns argc. */
 int ctrl_split(char *line, char **argv, int max_argv);
+
+#ifdef DH_DEBUG
+/* device_t lives in structs.h, but structs.h assumes prerequisites
+   (constants.h, hid_parser.h, pico/util/queue.h, ...) that are only
+   guaranteed to precede it inside main.h's own include order. Pull in
+   main.h rather than structs.h directly so control.h is safe to include
+   first, as control.c and control_parse.c both do. */
+#include "main.h"
+
+void control_task(device_t *state);
+void ctrl_reply(const char *fmt, ...);
+#endif

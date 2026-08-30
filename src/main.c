@@ -9,6 +9,7 @@
  * See the file LICENSE for the full license text.
  */
 #include "main.h"
+#include "control.h"
 
 /*********  Global Variables  **********/
 device_t global_state     = {0};
@@ -32,6 +33,7 @@ int main(void) {
         [5] = {.exec = &process_uart_tx_task,     .frequency = _TOP()},      // | Check if there are any packets to send over UART
 #ifdef DH_DEBUG
         [6] = {.exec = &cdc_drain_task,           .frequency = _HZ(1000)},   // | Drain debug log rings into CDC (core0 owns TinyUSB)
+        [7] = {.exec = &control_task,              .frequency = _HZ(100)},   // | Read and dispatch CDC control commands (core0 owns TinyUSB)
 #endif
     };                                                                       // `----- then go back and repeat forever
     const int NUM_TASKS = ARRAY_SIZE(tasks_core0);
