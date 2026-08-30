@@ -223,6 +223,10 @@ bool validate_packet(uart_packet_t *packet) {
 static uint8_t   _log_storage[2][DH_LOG_RING_SIZE];
 static log_ring_t _log_rings[2];
 
+/* Which ring dh_log_drain() visits first. Alternated every call so that
+   sustained output on one ring can never starve the other. */
+static uint8_t _drain_turn = 0;
+
 void dh_log_init(void) {
     for (int i = 0; i < 2; i++)
         log_ring_init(&_log_rings[i], _log_storage[i], DH_LOG_RING_SIZE);
@@ -251,28 +255,38 @@ int dh_debug_printf(const char *format, ...) {
     return string_len;
 }
 
-/* Drains both rings into the CDC endpoint. Runs on core0 only. */
+/* Drains both rings into the CDC endpoint. Runs on core0 only.
+
+   Which ring is served first alternates every call (_drain_turn). Ring 0
+   is core0's own log; ring 1 carries 9 of the 14 DEBUG_* call sites (the
+   entire USB host path on core1). If ring 0 were always served first and
+   the loop bailed out the instant the CDC buffer filled up, sustained
+   core0 log output could starve ring 1 forever - exactly the host-path
+   diagnostics this logging exists to capture would silently never appear.
+   Do not "simplify" this back to a fixed 0,1 order. */
 void dh_log_drain(void) {
     if (!tud_cdc_n_connected(0))
         return;
 
-    for (int i = 0; i < 2; i++) {
+    for (int n = 0; n < 2; n++) {
+        int i = (_drain_turn + n) & 1;
+
         uint32_t dropped = log_ring_take_dropped(&_log_rings[i]);
 
         if (dropped) {
             char note[64];
-            int  n = snprintf(note, sizeof(note), "[%" PRIu64 "] LOST: %lu bytes (core%d)\n",
+            int  m = snprintf(note, sizeof(note), "[%" PRIu64 "] LOST: %lu bytes (core%d)\n",
                               time_us_64() / 1000, (unsigned long)dropped, i);
             /* If even this does not fit, fold it back into the counter so the
                loss is reported later rather than forgotten. */
-            if (log_ring_write(&_log_rings[i], (const uint8_t *)note, n) == 0)
+            if (log_ring_write(&_log_rings[i], (const uint8_t *)note, m) == 0)
                 _log_rings[i].dropped += dropped;
         }
 
         uint32_t space = tud_cdc_n_write_available(0);
 
         if (space == 0)
-            return;
+            break;
 
         uint8_t  chunk[64];
         uint32_t want = (space < sizeof(chunk)) ? space : sizeof(chunk);
@@ -281,6 +295,8 @@ void dh_log_drain(void) {
         if (got)
             tud_cdc_n_write(0, chunk, got);
     }
+
+    _drain_turn ^= 1;
 
     tud_cdc_n_write_flush(0);
 }
