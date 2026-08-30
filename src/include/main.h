@@ -58,20 +58,52 @@
 #include <pico/stdlib.h>
 #include <pico/unique_id.h>
 
-/* Debug logging macros - only active when DH_DEBUG is defined */
+/* Debug logging - only active when DH_DEBUG is defined */
 #ifdef DH_DEBUG
     #include <stdio.h>
     #include <inttypes.h>
-    extern int dh_debug_printf(const char *format, ...);
-    extern void dh_log_init(void);
-    extern void dh_log_drain(void);
-    #define DEBUG_LOG(fmt, ...) dh_debug_printf("[%" PRIu64 "] " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
-    #define DEBUG_USB(fmt, ...) dh_debug_printf("[%" PRIu64 "] USB: " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
-    #define DEBUG_HID(fmt, ...) dh_debug_printf("[%" PRIu64 "] HID: " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
-    #define DEBUG_STATE(fmt, ...) dh_debug_printf("[%" PRIu64 "] STATE: " fmt "\n", time_us_64() / 1000, ##__VA_ARGS__)
+
+    enum dh_log_cat {
+        DH_LOG_USB    = 1u << 0, /* mount/unmount, addresses, protocols */
+        DH_LOG_DESC   = 1u << 1, /* raw HID report descriptor dumps */
+        DH_LOG_PARSE  = 1u << 2, /* parser interpretation, unhandled usages */
+        DH_LOG_HIDIN  = 1u << 3, /* raw incoming HID reports */
+        DH_LOG_HIDOUT = 1u << 4, /* reports we emit to the host */
+        DH_LOG_STATE  = 1u << 5, /* output switching, config mode, hotkeys */
+        DH_LOG_UART   = 1u << 6, /* inter-board packets */
+    };
+
+    extern int         dh_debug_printf(const char *format, ...);
+    extern void        dh_log_init(void);
+    extern void        dh_log_drain(void);
+    extern bool        dh_log_enabled(uint32_t cat);
+    extern void        dh_log_set(uint32_t cat, bool on);
+    extern uint32_t    dh_log_mask(void);
+    extern int         dh_log_cat_from_name(const char *name);
+    extern const char *dh_log_cat_name(uint32_t bit);
+
+    #define DH_LOG(cat, tag, fmt, ...)                                        \
+        do {                                                                  \
+            if (dh_log_enabled(cat))                                          \
+                dh_debug_printf("[%" PRIu64 "] " tag ": " fmt "\n",           \
+                                time_us_64() / 1000, ##__VA_ARGS__);          \
+        } while (0)
+
+    #define DEBUG_LOG(fmt, ...)    DH_LOG(DH_LOG_STATE,  "LOG",    fmt, ##__VA_ARGS__)
+    #define DEBUG_USB(fmt, ...)    DH_LOG(DH_LOG_USB,    "USB",    fmt, ##__VA_ARGS__)
+    #define DEBUG_HID(fmt, ...)    DH_LOG(DH_LOG_HIDIN,  "HID",    fmt, ##__VA_ARGS__)
+    #define DEBUG_STATE(fmt, ...)  DH_LOG(DH_LOG_STATE,  "STATE",  fmt, ##__VA_ARGS__)
+    #define DEBUG_DESC(fmt, ...)   DH_LOG(DH_LOG_DESC,   "DESC",   fmt, ##__VA_ARGS__)
+    #define DEBUG_PARSE(fmt, ...)  DH_LOG(DH_LOG_PARSE,  "PARSE",  fmt, ##__VA_ARGS__)
+    #define DEBUG_HIDOUT(fmt, ...) DH_LOG(DH_LOG_HIDOUT, "HIDOUT", fmt, ##__VA_ARGS__)
+    #define DEBUG_UART(fmt, ...)   DH_LOG(DH_LOG_UART,   "UART",   fmt, ##__VA_ARGS__)
 #else
     #define DEBUG_LOG(fmt, ...)
     #define DEBUG_USB(fmt, ...)
     #define DEBUG_HID(fmt, ...)
     #define DEBUG_STATE(fmt, ...)
+    #define DEBUG_DESC(fmt, ...)
+    #define DEBUG_PARSE(fmt, ...)
+    #define DEBUG_HIDOUT(fmt, ...)
+    #define DEBUG_UART(fmt, ...)
 #endif

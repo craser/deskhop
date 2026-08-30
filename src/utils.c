@@ -232,6 +232,56 @@ void dh_log_init(void) {
         log_ring_init(&_log_rings[i], _log_storage[i], DH_LOG_RING_SIZE);
 }
 
+/* Quiet by default: USB and STATE are low-volume and almost always wanted.
+   HIDIN in particular is a firehose and is opt-in. */
+static uint32_t _log_mask = DH_LOG_USB | DH_LOG_STATE;
+
+static const struct {
+    const char *name;
+    uint32_t    bit;
+} _log_cats[] = {
+    {"usb", DH_LOG_USB},     {"desc", DH_LOG_DESC},     {"parse", DH_LOG_PARSE},
+    {"hidin", DH_LOG_HIDIN}, {"hidout", DH_LOG_HIDOUT}, {"state", DH_LOG_STATE},
+    {"uart", DH_LOG_UART},
+};
+
+bool dh_log_enabled(uint32_t cat) {
+    return (_log_mask & cat) != 0;
+}
+
+void dh_log_set(uint32_t cat, bool on) {
+    if (on)
+        _log_mask |= cat;
+    else
+        _log_mask &= ~cat;
+}
+
+uint32_t dh_log_mask(void) {
+    return _log_mask;
+}
+
+int dh_log_cat_from_name(const char *name) {
+    if (strcmp(name, "all") == 0) {
+        uint32_t all = 0;
+        for (size_t i = 0; i < sizeof(_log_cats) / sizeof(_log_cats[0]); i++)
+            all |= _log_cats[i].bit;
+        return (int)all;
+    }
+    for (size_t i = 0; i < sizeof(_log_cats) / sizeof(_log_cats[0]); i++) {
+        if (strcmp(name, _log_cats[i].name) == 0)
+            return (int)_log_cats[i].bit;
+    }
+    return 0;
+}
+
+const char *dh_log_cat_name(uint32_t bit) {
+    for (size_t i = 0; i < sizeof(_log_cats) / sizeof(_log_cats[0]); i++) {
+        if (_log_cats[i].bit == bit)
+            return _log_cats[i].name;
+    }
+    return "?";
+}
+
 /* Formats into a stack buffer and hands the bytes to this core's ring.
    Deliberately touches no TinyUSB state: only core0 may do that, and this
    is called from both cores. Never blocks. */
