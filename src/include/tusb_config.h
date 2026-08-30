@@ -94,6 +94,18 @@
 #define CFG_TUD_CDC           1
 
 // Use a custom debug printf function.
+//
+// WARNING: this is safe only because CFG_TUSB_DEBUG is never defined in this
+// project. dh_debug_printf's ring for core0 (ring 0) assumes a single
+// producer: task-context code on core0. If CFG_TUSB_DEBUG is ever set (e.g.
+// to 1+) to enable TinyUSB's TU_LOG tracing, some TU_LOG call sites fire from
+// inside the USBCTRL IRQ handler on core0. An IRQ-context call into
+// dh_debug_printf can then preempt a task-context log_ring_write already in
+// progress on ring 0, giving that ring two "producers" (task + IRQ) and
+// breaking the single-producer/single-consumer contract log_ring.h depends
+// on for its lock-free head/tail arithmetic. Do not turn on CFG_TUSB_DEBUG
+// without first making dh_debug_printf (or a separate IRQ-safe path)
+// interrupt-safe on ring 0.
 #define CFG_TUSB_DEBUG_PRINTF dh_debug_printf
 extern int dh_debug_printf(const char *__restrict __format, ...);
 

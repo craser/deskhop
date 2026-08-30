@@ -243,10 +243,13 @@ void packet_receiver_task(device_t *state) {
     }
 }
 
-/* Drains queued debug log bytes into the CDC endpoint. Core0 only, because
-   core0 is the only core permitted to call TinyUSB device APIs. */
-void cdc_drain_task(device_t *state) {
 #ifdef DH_DEBUG
+/* Drains queued debug log bytes into the CDC endpoint. Core0 only, because
+   core0 is the only core permitted to call TinyUSB device APIs. Only exists
+   in debug builds - see the matching #ifdef around its registration in
+   tasks_core0[] in main.c and its declaration in tasks.h - so a release
+   build has no empty stub task inflating core0's per-iteration cost. */
+void cdc_drain_task(device_t *state) {
     dh_log_drain();
-#endif
 }
+#endif

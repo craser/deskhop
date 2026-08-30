@@ -277,10 +277,25 @@ void dh_log_drain(void) {
             char note[64];
             int  m = snprintf(note, sizeof(note), "[%" PRIu64 "] LOST: %lu bytes (core%d)\n",
                               time_us_64() / 1000, (unsigned long)dropped, i);
-            /* If even this does not fit, fold it back into the counter so the
-               loss is reported later rather than forgotten. */
-            if (log_ring_write(&_log_rings[i], (const uint8_t *)note, m) == 0)
-                _log_rings[i].dropped += dropped;
+
+            /* snprintf returns the length it *would* have written; clamp it
+               and guard against a negative (encoding error) return before
+               using it as a byte count into a 64-byte stack buffer. */
+            if (m < 0)
+                m = 0;
+            else if (m > (int)sizeof(note) - 1)
+                m = (int)sizeof(note) - 1;
+
+            /* Written straight to the CDC endpoint, NOT through log_ring_write:
+               core0 already owns the endpoint here, and core0 is not the
+               producer for ring 1 (core1's ring). Routing this through
+               log_ring_write(&_log_rings[i], ...) would make core0 a second
+               producer on core1's ring, breaking the single-producer/
+               single-consumer contract the ring depends on for its lock-free
+               head/tail arithmetic - on Cortex-M0+ (no LDREX/STREX) that is a
+               real, not theoretical, race. Do not "restore" that call. */
+            if (m > 0)
+                tud_cdc_n_write(0, (const uint8_t *)note, (uint32_t)m);
         }
 
         uint32_t space = tud_cdc_n_write_available(0);

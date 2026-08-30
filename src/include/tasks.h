@@ -22,7 +22,9 @@
  *  Individual Task Functions
  *==============================================================================*/
 
+#ifdef DH_DEBUG
 void cdc_drain_task(device_t *);
+#endif
 void firmware_upgrade_task(device_t *);
 void heartbeat_output_task(device_t *);
 void kick_watchdog_task(device_t *);
