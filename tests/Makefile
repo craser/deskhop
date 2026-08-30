@@ -1,0 +1,16 @@
+CC      ?= cc
+CFLAGS  ?= -std=c11 -Wall -Wextra -Werror -g -I../src/include -I../src
+
+BINARIES = test_log_ring
+
+.PHONY: all clean test
+all: $(BINARIES)
+
+test_log_ring: test_log_ring.c ../src/log_ring.c
+	$(CC) $(CFLAGS) -o $@ $^
+
+test: all
+	@for b in $(BINARIES); do echo "--- $$b ---"; ./$$b || exit 1; done
+
+clean:
+	rm -f $(BINARIES)
