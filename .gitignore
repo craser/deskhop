@@ -7,3 +7,4 @@ build_rel
 .claude
 tests/test_log_ring
 *.dSYM/
+tests/test_control_parse
