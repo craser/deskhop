@@ -298,6 +298,18 @@ Three phases, each independently useful and independently verifiable.
   unlikely, and the ROM bootloader fallback catches most of the remainder.
 - **macOS-specific.** `ioreg`, `/Volumes`, and `/dev/cu.*` are assumed. Linux
   support is a later change, isolated to a platform layer in `dhctl`.
-- **Ring buffer sizing.** 4 KB per core is an estimate. If `LOST:` lines appear
-  during normal `HIDIN` capture, the size or the drain rate needs raising;
-  the counters make this visible rather than silent.
+- **Ring buffer sizing and drain throughput.** *Deferred, known open question.*
+  4 KiB per core is a guess, and it is the least-supported number in this
+  design. A high-report-rate gaming mouse producing `HIDIN` hex dumps can
+  plausibly generate data faster than a 64-byte CDC endpoint drained once per
+  core0 task-loop pass can carry it. If that happens, a larger buffer only
+  delays the overflow rather than preventing it, and the fix is a change in
+  approach rather than a constant: draining more than once per pass, raising
+  `CFG_TUD_CDC_TX_BUFSIZE` from its current 64 bytes
+  (`src/include/tusb_config.h:102`), emitting reports in a compact binary
+  framing instead of hex text, or rate-limiting `HIDIN` at the source.
+
+  Accepted for now rather than designed around, because the `LOST:` counters
+  make the failure loud and measurable instead of silent, and because the
+  actual throughput is cheap to measure once Phase 1 exists. Revisit if
+  `LOST:` lines appear during ordinary capture.
