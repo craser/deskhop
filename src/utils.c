@@ -220,6 +220,13 @@ bool validate_packet(uart_packet_t *packet) {
 
 #define DH_LOG_RING_SIZE 4096
 
+/* log_ring_write/read/read_line all mask indices with (size - 1), which
+   only behaves correctly when size is a nonzero power of two. This is
+   free at compile time and replaces a runtime assert we decided not to
+   add. */
+_Static_assert(DH_LOG_RING_SIZE > 0 && (DH_LOG_RING_SIZE & (DH_LOG_RING_SIZE - 1)) == 0,
+               "DH_LOG_RING_SIZE must be a nonzero power of two");
+
 static uint8_t   _log_storage[2][DH_LOG_RING_SIZE];
 static log_ring_t _log_rings[2];
 
@@ -232,14 +239,20 @@ static uint8_t _drain_turn = 0;
    log_ring_read_line in log_ring.c: log_ring_write is all-or-nothing, and
    every producer - DH_LOG, ctrl_reply via dh_debug_printf - appends '\n').
    So a chunk NOT ending in '\n' can only mean one thing: the message is
-   longer than the chunk buffer (dh_debug_printf caps a message at 256
-   bytes, and chunks here are read up to 64 bytes at a time, so at most 4
-   consecutive passes). _drain_locked pins the drain to that ring until it
-   finishes the line, so the other ring's bytes can never land inside it -
-   e.g. a control-channel "<ok pong>" reply splicing into the middle of a
-   "HID:" line. Because log_ring_read_line only ever returns a partial,
-   non-newline-terminated chunk for this one reason, the lock is bounded by
-   construction: it cannot outlive the over-length message that set it. */
+   longer than the chunk buffer passed to log_ring_read_line below. That
+   chunk buffer is "want" bytes, and want = min(space, 64) where `space`
+   comes from a 64-byte CDC TX FIFO that is routinely well below 64 bytes
+   free under real load - so this is NOT rare and NOT bounded by
+   dh_debug_printf's 256-byte cap: even a 40-byte line can take several
+   passes whenever the FIFO is nearly full. _drain_locked pins the drain to
+   that ring until it finishes the line, so the other ring's bytes can
+   never land inside it - e.g. a control-channel "<ok pong>" reply
+   splicing into the middle of a "HID:" line. Because log_ring_read_line
+   only ever returns a partial, non-newline-terminated chunk for this one
+   reason, the lock is bounded by construction: it resolves once enough
+   CDC TX FIFO space has drained to fit the rest of the line, which is
+   bounded by the CDC drain rate (how fast the host polls), not by a fixed
+   pass count. */
 static int _drain_locked = -1;
 
 void dh_log_init(void) {
@@ -297,6 +310,19 @@ const char *dh_log_cat_name(uint32_t bit) {
     return "?";
 }
 
+/* Lets callers (cmd_log's "log status") iterate every known category
+   without hardcoding the count, so adding a category to _log_cats can
+   never silently leave it out of that listing. */
+size_t dh_log_cat_count(void) {
+    return sizeof(_log_cats) / sizeof(_log_cats[0]);
+}
+
+uint32_t dh_log_cat_bit_at(size_t idx) {
+    if (idx >= dh_log_cat_count())
+        return 0;
+    return _log_cats[idx].bit;
+}
+
 /* Formats into a stack buffer and hands the bytes to this core's ring.
    Deliberately touches no TinyUSB state: only core0 may do that, and this
    is called from both cores. Never blocks. */
@@ -312,8 +338,19 @@ int dh_debug_printf(const char *format, ...) {
         return 0;
 
     /* vsnprintf returns the length it *would* have written; clamp it. */
-    if ((size_t)string_len > sizeof(buffer) - 1)
+    if ((size_t)string_len > sizeof(buffer) - 1) {
         string_len = sizeof(buffer) - 1;
+
+        /* Truncation can cut off whatever the format string would have
+           ended with, including its trailing '\n'. log_ring_read_line and
+           dh_log_drain's _drain_locked both depend on every message in a
+           ring being newline-terminated (see log_ring_read_line's
+           contract) to ever unlock again. Force the last byte so a
+           clamped message can never violate that invariant - currently
+           unreachable (longest call site is ~150 bytes, ctrl_reply is
+           capped at 200) but nothing else enforces it. */
+        buffer[string_len - 1] = '\n';
+    }
 
     log_ring_write(&_log_rings[get_core_num()], (const uint8_t *)buffer, string_len);
 
@@ -352,7 +389,12 @@ void dh_log_drain(void) {
            the lock exists to protect, which is the exact corruption this
            function exists to prevent. */
         if (_drain_locked < 0) {
-            uint32_t dropped = log_ring_take_dropped(&_log_rings[i]);
+            /* Peek only - does not mark anything as reported yet. We must
+               know the exact byte count before we know whether the note
+               even fits in the TX FIFO right now (tud_cdc_n_write_available
+               is read below only for our own local check, since we need to
+               know `m` first to decide, not the other way around). */
+            uint32_t dropped = log_ring_dropped_pending(&_log_rings[i]);
 
             if (dropped) {
                 char note[64];
@@ -367,16 +409,39 @@ void dh_log_drain(void) {
                 else if (m > (int)sizeof(note) - 1)
                     m = (int)sizeof(note) - 1;
 
-                /* Written straight to the CDC endpoint, NOT through log_ring_write:
-                   core0 already owns the endpoint here, and core0 is not the
-                   producer for ring 1 (core1's ring). Routing this through
-                   log_ring_write(&_log_rings[i], ...) would make core0 a second
-                   producer on core1's ring, breaking the single-producer/
-                   single-consumer contract the ring depends on for its lock-free
-                   head/tail arithmetic - on Cortex-M0+ (no LDREX/STREX) that is a
-                   real, not theoretical, race. Do not "restore" that call. */
-                if (m > 0)
+                /* tud_cdc_n_write (tu_fifo_write_n) truncates to whatever
+                   space is left and returns the truncated count - it does
+                   NOT tell us it dropped bytes. Writing an unconditionally-
+                   large note into a near-full FIFO would both lose part of
+                   the "LOST: N bytes" text (destroying the very count we're
+                   trying to report) and leave a newline-less fragment in
+                   the FIFO that the next real log line would be
+                   concatenated onto, corrupting a line-oriented parser's
+                   framing. So check available space FIRST and only emit -
+                   and only acknowledge the count via log_ring_ack_dropped -
+                   when the whole note fits. If it doesn't fit right now,
+                   we simply don't ack: log_ring_dropped_pending will return
+                   this same count (plus anything newly dropped meanwhile)
+                   on a later call, so the loss is reported late rather than
+                   erased. */
+                if (m > 0 && (uint32_t)m <= tud_cdc_n_write_available(0)) {
                     tud_cdc_n_write(0, (const uint8_t *)note, (uint32_t)m);
+
+                    /* Written straight to the CDC endpoint, NOT through
+                       log_ring_write: core0 already owns the endpoint here,
+                       and core0 is not the producer for ring 1 (core1's
+                       ring). Routing this through log_ring_write(&_log_rings[i],
+                       ...) would make core0 a second producer on core1's
+                       ring, breaking the single-producer/single-consumer
+                       contract the ring depends on for its lock-free
+                       head/tail arithmetic - on Cortex-M0+ (no LDREX/STREX)
+                       that is a real, not theoretical, race. Do not
+                       "restore" that call. Likewise log_ring_ack_dropped
+                       only ever writes `reported`, never `dropped` itself,
+                       for the same single-writer-per-field reason - see
+                       log_ring_t's field-ownership comment in log_ring.h. */
+                    log_ring_ack_dropped(&_log_rings[i], dropped);
+                }
             }
         }
 
@@ -401,8 +466,13 @@ void dh_log_drain(void) {
                locked to this ring and stop for this pass; the next
                dh_log_drain() call resumes exactly where this one left
                off, on the same ring, until a returned chunk finally ends
-               in '\n' - bounded to a handful of passes by
-               dh_debug_printf's 256-byte cap. */
+               in '\n'. That is NOT bounded to a handful of passes by
+               dh_debug_printf's 256-byte cap - "want" is min(space, 64)
+               and `space` comes from a 64-byte CDC TX FIFO that is often
+               well under 64 bytes free under real load, so even a message
+               far short of the 256-byte cap can take many passes. The
+               real bound is the CDC drain rate: how fast the host polls
+               the endpoint and frees FIFO space. */
             _drain_locked = i;
             tud_cdc_n_write_flush(0);
             return;

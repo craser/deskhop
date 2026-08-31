@@ -22,10 +22,11 @@
  */
 typedef struct {
     uint8_t          *buf;
-    uint32_t          size;    /* power of two */
-    volatile uint32_t head;    /* producer only */
-    volatile uint32_t tail;    /* consumer only */
-    volatile uint32_t dropped; /* bytes discarded because they did not fit */
+    uint32_t          size;     /* power of two */
+    volatile uint32_t head;     /* producer only */
+    volatile uint32_t tail;     /* consumer only */
+    volatile uint32_t dropped;  /* producer only: bytes discarded because they did not fit */
+    volatile uint32_t reported; /* consumer only (core0): dropped bytes already surfaced via LOST: */
 } log_ring_t;
 
 void     log_ring_init(log_ring_t *r, uint8_t *storage, uint32_t size);
@@ -52,5 +53,13 @@ uint32_t log_ring_read_line(log_ring_t *r, uint8_t *out, uint32_t max);
 uint32_t log_ring_used(const log_ring_t *r);
 uint32_t log_ring_free(const log_ring_t *r);
 
-/* Returns the dropped-byte count and resets it to zero. */
-uint32_t log_ring_take_dropped(log_ring_t *r);
+/* Peeks the number of bytes dropped and not yet acknowledged. Read-only:
+   does not mark anything as reported. Consumer-only (core0). */
+uint32_t log_ring_dropped_pending(const log_ring_t *r);
+
+/* Acknowledges `n` previously-peeked dropped bytes (see
+   log_ring_dropped_pending) so they are not reported again. `n` must come
+   from a prior log_ring_dropped_pending() call on this ring, not a fresh
+   read of the producer's counter - see log_ring.c for why. Consumer-only
+   (core0): this is the only function that writes `reported`. */
+void log_ring_ack_dropped(log_ring_t *r, uint32_t n);

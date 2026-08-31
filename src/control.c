@@ -60,10 +60,17 @@ static void cmd_ping(device_t *state, int argc, char **argv) {
 }
 
 static void cmd_whoami(device_t *state, int argc, char **argv) {
+    /* Same value used as the USB serial number - see tud_descriptor_string_cb
+       in usb_descriptors.c. Recomputed here rather than shared with that
+       translation unit's cache since it's cheap and this call is rare. */
+    char board_id[PICO_UNIQUE_BOARD_ID_SIZE_BYTES * 2 + 1];
+    pico_get_unique_board_id_string(board_id, sizeof(board_id));
+
     ctrl_reply("<begin whoami>");
     ctrl_reply("role=%c", state->board_role == OUTPUT_A ? 'A' : 'B');
     ctrl_reply("version=%u", state->_running_fw.version);
     ctrl_reply("build_id=%s", DH_BUILD_ID);
+    ctrl_reply("board_id=%s", board_id);
     ctrl_reply("active_output=%c", state->active_output == OUTPUT_A ? 'A' : 'B');
     ctrl_reply("config_mode=%d", state->config_mode_active ? 1 : 0);
     ctrl_reply("<end whoami>");
@@ -114,8 +121,11 @@ static void cmd_log(device_t *state, int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "status") == 0) {
         uint32_t mask = dh_log_mask();
         ctrl_reply("<begin log>");
-        for (int bit = 0; bit < 7; bit++) {
-            uint32_t b = 1u << bit;
+        /* Derived from the category table itself (not a hardcoded count)
+           so a future category added to _log_cats can't silently be left
+           out of "log status". */
+        for (size_t idx = 0; idx < dh_log_cat_count(); idx++) {
+            uint32_t b = dh_log_cat_bit_at(idx);
             ctrl_reply("%s=%d", dh_log_cat_name(b), (mask & b) ? 1 : 0);
         }
         ctrl_reply("<end log>");
@@ -123,7 +133,7 @@ static void cmd_log(device_t *state, int argc, char **argv) {
     }
 
     if (argc != 3) {
-        ctrl_reply("<err usage: log <category|all> <on|off> | log status>");
+        ctrl_reply("<err usage: log category|all on|off, or log status>");
         return;
     }
 
@@ -161,8 +171,16 @@ static void cmd_devices(device_t *state, int argc, char **argv) {
             if (!iface->mounted)
                 continue;
 
-            ctrl_reply("addr=%d inst=%d proto=%d kbd=%d mouse=%d nkro=%d report_id=%d",
-                       addr + 1, inst, iface->protocol,
+            /* tuh_vid_pid_get takes the device address, which is 1-based
+               (addr here is the 0-based array index), matching the addr+1
+               already used below. Print zeros rather than skipping the
+               line if it fails, so the line's field count/order never
+               varies. */
+            uint16_t vid = 0, pid = 0;
+            tuh_vid_pid_get((uint8_t)(addr + 1), &vid, &pid);
+
+            ctrl_reply("addr=%d inst=%d vid=0x%04x pid=0x%04x proto=%d kbd=%d mouse=%d nkro=%d report_id=%d",
+                       addr + 1, inst, vid, pid, iface->protocol,
                        iface->keyboard.is_found ? 1 : 0,
                        iface->mouse.is_found ? 1 : 0,
                        iface->keyboard.is_nkro ? 1 : 0,
@@ -194,7 +212,12 @@ static bool is_numeric(const char *s) {
 
 static void cmd_parsed(device_t *state, int argc, char **argv) {
     if (argc != 3) {
-        ctrl_reply("<err usage: parsed <addr> <instance>>");
+        ctrl_reply("<err usage: parsed addr instance>");
+        return;
+    }
+
+    if (!is_numeric(argv[1])) {
+        ctrl_reply("<err addr must be numeric>");
         return;
     }
 

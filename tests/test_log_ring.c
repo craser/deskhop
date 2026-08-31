@@ -27,9 +27,25 @@ static void test_write_is_all_or_nothing(void) {
     assert(log_ring_write(&ring, (const uint8_t *)"0123456789", 10) == 10);
     assert(log_ring_write(&ring, (const uint8_t *)"abcdefghij", 10) == 0);
     assert(log_ring_used(&ring) == 10);
-    assert(log_ring_take_dropped(&ring) == 10);
-    /* take_dropped clears the counter */
-    assert(log_ring_take_dropped(&ring) == 0);
+    /* Peeking is read-only: repeated calls return the same count until
+       acknowledged. */
+    assert(log_ring_dropped_pending(&ring) == 10);
+    assert(log_ring_dropped_pending(&ring) == 10);
+    log_ring_ack_dropped(&ring, 10);
+    assert(log_ring_dropped_pending(&ring) == 0);
+}
+
+static void test_zero_size_ring_rejects_write(void) {
+    /* Deliberately NOT log_ring_init'd: all fields zero (size=0, buf=NULL),
+       matching the real window on boot before dh_log_init() runs. A write
+       here must reject cleanly rather than deref a NULL buf or compute a
+       bogus mask from (size - 1) underflowing when size is 0. */
+    log_ring_t zero_ring;
+    memset(&zero_ring, 0, sizeof(zero_ring));
+
+    assert(log_ring_write(&zero_ring, (const uint8_t *)"x", 1) == 0);
+    assert(log_ring_used(&zero_ring) == 0);
+    assert(log_ring_dropped_pending(&zero_ring) == 1);
 }
 
 static void test_wraparound(void) {
@@ -99,6 +115,32 @@ static void test_read_line_over_length_returns_max_no_newline(void) {
     assert(log_ring_used(&ring) == 8);
 }
 
+static void test_read_line_over_length_with_newline_beyond_max(void) {
+    setup();
+    uint8_t out[8] = {0};
+    /* 16-byte ring: write 15 bytes with the only '\n' at index 14, past an
+       8-byte read window. This is the common production path with a
+       64-byte CDC TX FIFO (used > max with a newline further out than the
+       window), not a corner case. A regression that scanned the whole
+       `used` region instead of capping the scan at `max` would find this
+       newline and either overrun `out` or wrongly report a complete
+       15-byte line through an 8-byte buffer; every existing test before
+       this one has a newline within its window or none at all, so none of
+       them would have caught that. */
+    assert(log_ring_write(&ring, (const uint8_t *)"0123456789ABCD\n", 15) == 15);
+
+    assert(log_ring_read_line(&ring, out, 8) == 8);
+    assert(memcmp(out, "01234567", 8) == 0);
+    assert(out[7] != '\n');
+    assert(log_ring_used(&ring) == 7);
+
+    /* The rest, including the newline, completes on the next call. */
+    uint8_t out2[16] = {0};
+    assert(log_ring_read_line(&ring, out2, sizeof(out2)) == 7);
+    assert(memcmp(out2, "89ABCD\n", 7) == 0);
+    assert(log_ring_used(&ring) == 0);
+}
+
 static void test_read_line_partial_trailing_no_newline_returns_zero(void) {
     setup();
     uint8_t out[16] = {0};
@@ -133,12 +175,14 @@ static void test_read_line_wraparound(void) {
 int main(void) {
     test_roundtrip();
     test_write_is_all_or_nothing();
+    test_zero_size_ring_rejects_write();
     test_wraparound();
     test_partial_read();
     test_free_accounting();
     test_read_line_single_short_line();
     test_read_line_two_queued_returns_only_first();
     test_read_line_over_length_returns_max_no_newline();
+    test_read_line_over_length_with_newline_beyond_max();
     test_read_line_partial_trailing_no_newline_returns_zero();
     test_read_line_wraparound();
     printf("log_ring: all tests passed\n");

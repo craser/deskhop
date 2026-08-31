@@ -81,6 +81,8 @@
     extern uint32_t    dh_log_mask(void);
     extern int         dh_log_cat_from_name(const char *name);
     extern const char *dh_log_cat_name(uint32_t bit);
+    extern size_t      dh_log_cat_count(void);
+    extern uint32_t    dh_log_cat_bit_at(size_t idx);
 
     #define DH_LOG(cat, tag, fmt, ...)                                        \
         do {                                                                  \
@@ -89,21 +91,17 @@
                                 time_us_64() / 1000, ##__VA_ARGS__);          \
         } while (0)
 
-    #define DEBUG_LOG(fmt, ...)    DH_LOG(DH_LOG_STATE,  "LOG",    fmt, ##__VA_ARGS__)
     #define DEBUG_USB(fmt, ...)    DH_LOG(DH_LOG_USB,    "USB",    fmt, ##__VA_ARGS__)
     #define DEBUG_HID(fmt, ...)    DH_LOG(DH_LOG_HIDIN,  "HIDIN",  fmt, ##__VA_ARGS__)
     #define DEBUG_STATE(fmt, ...)  DH_LOG(DH_LOG_STATE,  "STATE",  fmt, ##__VA_ARGS__)
     #define DEBUG_DESC(fmt, ...)   DH_LOG(DH_LOG_DESC,   "DESC",   fmt, ##__VA_ARGS__)
     #define DEBUG_PARSE(fmt, ...)  DH_LOG(DH_LOG_PARSE,  "PARSE",  fmt, ##__VA_ARGS__)
     #define DEBUG_HIDOUT(fmt, ...) DH_LOG(DH_LOG_HIDOUT, "HIDOUT", fmt, ##__VA_ARGS__)
-    #define DEBUG_UART(fmt, ...)   DH_LOG(DH_LOG_UART,   "UART",   fmt, ##__VA_ARGS__)
 #else
-    #define DEBUG_LOG(fmt, ...)
     #define DEBUG_USB(fmt, ...)
     #define DEBUG_HID(fmt, ...)
     #define DEBUG_STATE(fmt, ...)
     #define DEBUG_DESC(fmt, ...)
     #define DEBUG_PARSE(fmt, ...)
     #define DEBUG_HIDOUT(fmt, ...)
-    #define DEBUG_UART(fmt, ...)
 #endif

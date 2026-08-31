@@ -148,8 +148,8 @@ multi-line dumps delimited by `<begin name>` / `<end name>`.
 | `bootsel` | `reset_usb_boot()`. Raw escape hatch. |
 | `reboot` | Plain reboot. |
 | `whoami` | Board role, firmware version, build ID, unique board ID, active output. |
-| `devices` | Connected USB device table: address, VID/PID, protocol, assigned `device_idx`. |
-| `parsed <addr>` | Parser interpretation of that device's report descriptor. |
+| `devices` | Connected USB device table: address, VID/PID, protocol, interface flags. |
+| `parsed <addr> <instance>` | Parser interpretation of that device's report descriptor. |
 | `log <cat> on\|off`, `log status` | Runtime mask control. |
 | `ping`, `help` | Liveness and discovery. |
 

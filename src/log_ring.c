@@ -21,11 +21,12 @@
 #endif
 
 void log_ring_init(log_ring_t *r, uint8_t *storage, uint32_t size) {
-    r->buf     = storage;
-    r->size    = size;
-    r->head    = 0;
-    r->tail    = 0;
-    r->dropped = 0;
+    r->buf      = storage;
+    r->size     = size;
+    r->head     = 0;
+    r->tail     = 0;
+    r->dropped  = 0;
+    r->reported = 0;
 }
 
 uint32_t log_ring_used(const log_ring_t *r) {
@@ -41,6 +42,11 @@ uint32_t log_ring_write(log_ring_t *r, const uint8_t *data, uint32_t len) {
         return 0;
 
     if (len > log_ring_free(r)) {
+        /* Producer-owned field (see log_ring_t): this core is the only
+           writer of `dropped`, so a plain non-atomic += is safe even
+           without LDREX/STREX. The consumer (core0) only ever reads it
+           indirectly via log_ring_dropped_pending()/log_ring_ack_dropped()
+           and never writes `dropped` itself - see those functions. */
         r->dropped += len;
         return 0;
     }
@@ -121,8 +127,22 @@ uint32_t log_ring_read_line(log_ring_t *r, uint8_t *out, uint32_t max) {
     return 0;
 }
 
-uint32_t log_ring_take_dropped(log_ring_t *r) {
-    uint32_t n = r->dropped;
-    r->dropped = 0;
-    return n;
+/* Consumer-only (core0), read-only: peeks how many bytes are dropped and
+   not yet acknowledged, without writing anything. Safe to call regardless
+   of what the producer core is doing to `dropped` concurrently, because it
+   never writes `dropped` and `reported` is written only here on core0. */
+uint32_t log_ring_dropped_pending(const log_ring_t *r) {
+    return r->dropped - r->reported;
+}
+
+/* Consumer-only (core0): acknowledges `n` previously-peeked dropped bytes
+   so a later log_ring_dropped_pending() does not report them again. `n`
+   must be a value obtained from log_ring_dropped_pending() on this same
+   ring (or less) - NOT a fresh re-read of `dropped`, since the producer
+   may have advanced `dropped` again in the meantime and re-reading it here
+   would silently mark those newer, not-yet-reported bytes as reported too.
+   `reported` is written only by this function, on core0, so this can never
+   race with log_ring_write's `dropped += len` on the producer core. */
+void log_ring_ack_dropped(log_ring_t *r, uint32_t n) {
+    r->reported += n;
 }

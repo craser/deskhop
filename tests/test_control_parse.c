@@ -24,6 +24,7 @@ static void test_extra_whitespace_and_cr(void) {
     char *argv[CTRL_MAX_ARGS];
     assert(ctrl_split(line, argv, CTRL_MAX_ARGS) == 3);
     assert(strcmp(argv[0], "log") == 0);
+    assert(strcmp(argv[1], "hidin") == 0);
     assert(strcmp(argv[2], "on") == 0);
 }
 
@@ -38,6 +39,9 @@ static void test_truncates_at_max_argv(void) {
     char *argv[CTRL_MAX_ARGS];
     assert(ctrl_split(line, argv, CTRL_MAX_ARGS) == CTRL_MAX_ARGS);
     assert(strcmp(argv[0], "a") == 0);
+    assert(strcmp(argv[1], "b") == 0);
+    assert(strcmp(argv[2], "c") == 0);
+    assert(strcmp(argv[3], "d") == 0);
 }
 
 int main(void) {
