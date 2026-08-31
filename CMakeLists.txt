@@ -117,9 +117,12 @@ target_compile_definitions(${binary}
 )
 
 ## Support building a debug version
+set(DH_BUILD_ID "unknown" CACHE STRING "Build identifier reported by the whoami command")
+
 if (DH_DEBUG)
   add_definitions(-DDH_DEBUG)
-  message(STATUS "DEBUG BUILD ENABLED - CDC serial logging active")
+  add_definitions(-DDH_BUILD_ID="${DH_BUILD_ID}")
+  message(STATUS "DEBUG BUILD ENABLED - CDC serial logging active, build id ${DH_BUILD_ID}")
 endif()
   
 target_include_directories(${binary} PUBLIC ${COMMON_INCLUDES})
