@@ -139,6 +139,17 @@ struct hid_interface_t {
     process_report_f report_handler[MAX_REPORTS];
     uint8_t protocol;
     bool uses_report_id;
+
+    /* Set unconditionally in tuh_hid_mount_cb and cleared for free by the
+       memset(iface, 0, ...) in tuh_hid_umount_cb. Needed because neither
+       "protocol" nor any parsed field is a reliable in-use signal on its
+       own: protocol_mode defaults to HID_PROTOCOL_BOOT (0) in TinyUSB for
+       any interface that was never explicitly switched to report protocol,
+       and a mounted interface whose descriptor the parser recognised
+       nothing in (no report ID, no matched usage) leaves every other field
+       at its zeroed default too - indistinguishable from a slot that was
+       never mounted at all. */
+    bool mounted;
 };
 
 typedef struct {

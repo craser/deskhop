@@ -11,6 +11,7 @@
 
 #ifdef DH_DEBUG
 
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -150,7 +151,14 @@ static void cmd_devices(device_t *state, int argc, char **argv) {
         for (int inst = 0; inst < MAX_INTERFACES; inst++) {
             hid_interface_t *iface = &state->iface[addr][inst];
 
-            if (!iface->keyboard.is_found && !iface->mouse.is_found && iface->protocol == 0)
+            /* iface->mounted is set unconditionally on mount and cleared by
+               umount's memset, so this also lists an interface the parser
+               recognised nothing in - the primary use case for this
+               command. Neither keyboard/mouse "is_found" nor "protocol"
+               alone can distinguish that case from a never-mounted slot:
+               protocol defaults to 0 (BOOT) in TinyUSB for anything not
+               explicitly switched to report protocol. */
+            if (!iface->mounted)
                 continue;
 
             ctrl_reply("addr=%d inst=%d proto=%d kbd=%d mouse=%d nkro=%d report_id=%d",
@@ -169,9 +177,29 @@ static void dump_report_val(const char *name, const report_val_t *v) {
                name, v->report_id, v->offset, v->size, v->usage_page, v->usage);
 }
 
+/* atoi() returns 0 for a non-numeric string, indistinguishable from a
+   genuine "0" - which matters here because 0 is a valid instance number.
+   Reject anything that isn't a non-empty run of digits before trusting the
+   atoi() result. */
+static bool is_numeric(const char *s) {
+    if (!s || !*s)
+        return false;
+
+    for (const char *p = s; *p; p++)
+        if (!isdigit((unsigned char)*p))
+            return false;
+
+    return true;
+}
+
 static void cmd_parsed(device_t *state, int argc, char **argv) {
     if (argc != 3) {
         ctrl_reply("<err usage: parsed <addr> <instance>>");
+        return;
+    }
+
+    if (!is_numeric(argv[2])) {
+        ctrl_reply("<err instance must be numeric>");
         return;
     }
 

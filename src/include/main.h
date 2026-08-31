@@ -91,7 +91,7 @@
 
     #define DEBUG_LOG(fmt, ...)    DH_LOG(DH_LOG_STATE,  "LOG",    fmt, ##__VA_ARGS__)
     #define DEBUG_USB(fmt, ...)    DH_LOG(DH_LOG_USB,    "USB",    fmt, ##__VA_ARGS__)
-    #define DEBUG_HID(fmt, ...)    DH_LOG(DH_LOG_HIDIN,  "HID",    fmt, ##__VA_ARGS__)
+    #define DEBUG_HID(fmt, ...)    DH_LOG(DH_LOG_HIDIN,  "HIDIN",  fmt, ##__VA_ARGS__)
     #define DEBUG_STATE(fmt, ...)  DH_LOG(DH_LOG_STATE,  "STATE",  fmt, ##__VA_ARGS__)
     #define DEBUG_DESC(fmt, ...)   DH_LOG(DH_LOG_DESC,   "DESC",   fmt, ##__VA_ARGS__)
     #define DEBUG_PARSE(fmt, ...)  DH_LOG(DH_LOG_PARSE,  "PARSE",  fmt, ##__VA_ARGS__)

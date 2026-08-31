@@ -176,6 +176,10 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_re
     /* Get interface information */
     hid_interface_t *iface = &global_state.iface[dev_addr-1][instance];
 
+    /* Set unconditionally, before any protocol- or parser-specific logic, so
+       it is true for every mounted interface including ones the parser
+       recognises nothing in - see the field comment in hid_parser.h. */
+    iface->mounted  = true;
     iface->protocol = tuh_hid_get_protocol(dev_addr, instance);
 
     /* Safeguard against memory corruption in case the number of instances exceeds our maximum */
@@ -228,7 +232,13 @@ static void debug_print_report(uint8_t dev_addr, uint8_t instance, const uint8_t
     if (!dh_log_enabled(DH_LOG_HIDIN))
         return;
 
-    char hex[32 * 3 + 1];
+    /* Zero-length interrupt IN packets reach this path (TinyUSB invokes the
+       callback unconditionally on transfer completion), and when len == 0
+       the formatting loop below never runs. Without this initialiser, "%s"
+       would read uninitialised stack until it happened to hit a NUL - which
+       could run long enough to make vsnprintf clamp and drop the trailing
+       newline, corrupting line framing. */
+    char hex[32 * 3 + 1] = {0};
     int  n = 0;
     /* Reports longer than 32 bytes are rare; truncation is marked so a reader
        never mistakes a clipped dump for a short report. */
