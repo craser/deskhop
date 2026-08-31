@@ -8,3 +8,4 @@ build_rel
 tests/test_log_ring
 *.dSYM/
 tests/test_control_parse
+tests/test_drain_loop

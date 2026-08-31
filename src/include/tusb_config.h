@@ -110,8 +110,17 @@
 extern int dh_debug_printf(const char *__restrict __format, ...);
 
 // Buffer sizes for CDC RX and TX.
+//
+// RX stays at 64 - the command reader depends on it matching
+// CTRL_MAX_LINE. TX is raised to 512 (from 64) because it is the value
+// tud_cdc_n_write_available() reports against, so it directly governs how
+// much dh_log_drain() can hand over per drain pass. Without headroom here,
+// a mount-time burst on core1 (descriptor dumps + unhandled-usage lines,
+// ~3-4 KB in ~1 ms) overruns the log rings before core0's 1 kHz drain task
+// can catch up, even though the underlying USB bulk packet size is still
+// 64 bytes regardless of this buffer. Costs ~448 bytes of RAM.
 #define CFG_TUD_CDC_RX_BUFSIZE 64
-#define CFG_TUD_CDC_TX_BUFSIZE 64
+#define CFG_TUD_CDC_TX_BUFSIZE 512
 
 // Line coding settings to use on CDC enumeration.
 #define CFG_TUH_CDC_LINE_CODING_ON_ENUM \
