@@ -13,10 +13,12 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "main.h"
 #include "misc.h"
+#include "hid_parser.h"
 #include "watchdog.h"
 
 #ifndef DH_BUILD_ID
@@ -142,6 +144,74 @@ static void cmd_log(device_t *state, int argc, char **argv) {
     ctrl_reply("<ok log %s %s>", argv[1], on ? "on" : "off");
 }
 
+static void cmd_devices(device_t *state, int argc, char **argv) {
+    ctrl_reply("<begin devices>");
+    for (int addr = 0; addr < MAX_DEVICES; addr++) {
+        for (int inst = 0; inst < MAX_INTERFACES; inst++) {
+            hid_interface_t *iface = &state->iface[addr][inst];
+
+            if (!iface->keyboard.is_found && !iface->mouse.is_found && iface->protocol == 0)
+                continue;
+
+            ctrl_reply("addr=%d inst=%d proto=%d kbd=%d mouse=%d nkro=%d report_id=%d",
+                       addr + 1, inst, iface->protocol,
+                       iface->keyboard.is_found ? 1 : 0,
+                       iface->mouse.is_found ? 1 : 0,
+                       iface->keyboard.is_nkro ? 1 : 0,
+                       iface->uses_report_id ? 1 : 0);
+        }
+    }
+    ctrl_reply("<end devices>");
+}
+
+static void dump_report_val(const char *name, const report_val_t *v) {
+    ctrl_reply("%s report_id=%d offset=%d size=%d usage_page=0x%04x usage=0x%04x",
+               name, v->report_id, v->offset, v->size, v->usage_page, v->usage);
+}
+
+static void cmd_parsed(device_t *state, int argc, char **argv) {
+    if (argc != 3) {
+        ctrl_reply("<err usage: parsed <addr> <instance>>");
+        return;
+    }
+
+    int addr = atoi(argv[1]);
+    int inst = atoi(argv[2]);
+
+    if (addr < 1 || addr > MAX_DEVICES || inst < 0 || inst >= MAX_INTERFACES) {
+        ctrl_reply("<err addr 1-%d instance 0-%d>", MAX_DEVICES, MAX_INTERFACES - 1);
+        return;
+    }
+
+    hid_interface_t *iface = &state->iface[addr - 1][inst];
+
+    ctrl_reply("<begin parsed>");
+    ctrl_reply("addr=%d inst=%d proto=%d uses_report_id=%d",
+               addr, inst, iface->protocol, iface->uses_report_id ? 1 : 0);
+
+    if (iface->mouse.is_found) {
+        ctrl_reply("mouse found report_id=%d", iface->mouse.report_id);
+        dump_report_val("mouse.buttons", &iface->mouse.buttons);
+        dump_report_val("mouse.move_x", &iface->mouse.move_x);
+        dump_report_val("mouse.move_y", &iface->mouse.move_y);
+        dump_report_val("mouse.wheel", &iface->mouse.wheel);
+        dump_report_val("mouse.pan", &iface->mouse.pan);
+    } else {
+        ctrl_reply("mouse not found");
+    }
+
+    if (iface->keyboard.is_found) {
+        ctrl_reply("keyboard found report_id=%d nkro=%d",
+                   iface->keyboard.report_id, iface->keyboard.is_nkro ? 1 : 0);
+        dump_report_val("kbd.modifier", &iface->keyboard.modifier);
+        dump_report_val("kbd.nkro", &iface->keyboard.nkro);
+    } else {
+        ctrl_reply("keyboard not found");
+    }
+
+    ctrl_reply("<end parsed>");
+}
+
 static void cmd_help(device_t *state, int argc, char **argv);
 
 static const struct {
@@ -156,6 +226,8 @@ static const struct {
     {"bootsel", cmd_bootsel, "reboot into ROM bootloader (mounts RPI-RP2)"},
     {"reboot",  cmd_reboot,  "plain reboot"},
     {"log",     cmd_log,     "log <cat|all> <on|off> | log status"},
+    {"devices", cmd_devices, "list connected HID interfaces"},
+    {"parsed",  cmd_parsed,  "parsed <addr> <instance>: dump parsed descriptor"},
 };
 
 #define NUM_COMMANDS (sizeof(_commands) / sizeof(_commands[0]))

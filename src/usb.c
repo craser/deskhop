@@ -151,6 +151,25 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_re
               itf_protocol == HID_ITF_PROTOCOL_MOUSE ? "MOUSE" : "OTHER",
               desc_len);
 
+#ifdef DH_DEBUG
+    if (dh_log_enabled(DH_LOG_DESC)) {
+        DEBUG_DESC("addr=%d instance=%d desc_len=%d", dev_addr, instance, desc_len);
+        /* 16 bytes per line keeps each log message well under the 256-byte
+           format buffer and makes the dump easy to read and to reassemble. */
+        for (uint16_t off = 0; off < desc_len; off += 16) {
+            char     hex[16 * 3 + 1];
+            int      n   = 0;
+            uint16_t end = (off + 16 < desc_len) ? off + 16 : desc_len;
+
+            for (uint16_t i = off; i < end; i++)
+                n += sprintf(hex + n, "%02x ", desc_report[i]);
+
+            DEBUG_DESC("%04x: %s", off, hex);
+        }
+        DEBUG_DESC("addr=%d end", dev_addr);
+    }
+#endif
+
     if (dev_addr > MAX_DEVICES || instance >= MAX_INTERFACES)
         return;
 
@@ -205,18 +224,21 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const *desc_re
 }
 
 #ifdef DH_DEBUG
-static void debug_print_report(uint8_t dev_addr, const uint8_t *report, uint16_t len) {
-    char hex_buf[64]; // 16 bytes * 3 chars per byte + "..." + null
-    int offset = 0;
+static void debug_print_report(uint8_t dev_addr, uint8_t instance, const uint8_t *report, uint16_t len) {
+    if (!dh_log_enabled(DH_LOG_HIDIN))
+        return;
 
-    for (int i = 0; i < len && i < 16; i++) {
-        offset += sprintf(hex_buf + offset, "%02x ", report[i]);
-    }
-    if (len > 16) {
-        sprintf(hex_buf + offset, "...");
-    }
+    char hex[32 * 3 + 1];
+    int  n = 0;
+    /* Reports longer than 32 bytes are rare; truncation is marked so a reader
+       never mistakes a clipped dump for a short report. */
+    uint16_t shown = (len > 32) ? 32 : len;
 
-    DEBUG_HID("Report[%d] len=%d: %s", dev_addr, len, hex_buf);
+    for (uint16_t i = 0; i < shown; i++)
+        n += sprintf(hex + n, "%02x ", report[i]);
+
+    DEBUG_HID("in addr=%d inst=%d len=%d: %s%s",
+              dev_addr, instance, len, hex, (len > shown) ? "(truncated)" : "");
 }
 #endif
 
@@ -225,7 +247,7 @@ void tuh_hid_report_received_cb(uint8_t dev_addr, uint8_t instance, uint8_t cons
     uint8_t const itf_protocol = tuh_hid_interface_protocol(dev_addr, instance);
 
 #ifdef DH_DEBUG
-    debug_print_report(dev_addr, report, len);
+    debug_print_report(dev_addr, instance, report, len);
 #endif
 
     if (dev_addr > MAX_DEVICES || instance >= MAX_INTERFACES)

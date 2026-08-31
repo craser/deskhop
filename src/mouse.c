@@ -328,8 +328,8 @@ void process_mouse_report(uint8_t *raw_report, int len, uint8_t itf, hid_interfa
     /* Interpret the mouse HID report, extract and save values we need. */
     extract_report_values(raw_report, len, state, &values, iface);
 
-    DEBUG_HID("Mouse: dx=%d dy=%d buttons=0x%02x",
-              values.move_x, values.move_y, values.buttons);
+    DEBUG_HIDOUT("mouse dx=%d dy=%d wheel=%d pan=%d buttons=0x%02x",
+                 values.move_x, values.move_y, values.wheel, values.pan, values.buttons);
 
     /* Calculate and update mouse pointer movement. */
     enum screen_pos_e switch_direction = update_mouse_position(state, &values);

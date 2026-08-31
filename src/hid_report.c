@@ -193,6 +193,8 @@ void extract_data(hid_interface_t *iface, report_val_t *val) {
     /* We extracted all we could find in the descriptor to report_values, now go through them and
        match them up with the values in the table above, then store those values for later reference */
 
+    bool matched = false;
+
     for (const usage_map_t *hay = map; hay != &map[ARRAY_SIZE(map)]; hay++) {
         /* ---> If any condition is not defined, we consider it as matched <--- */
         bool global_usages_match = (val->global_usage == hay->global_usage) || (hay->global_usage == 0);
@@ -205,8 +207,14 @@ void extract_data(hid_interface_t *iface, report_val_t *val) {
 
             if (val->report_id < MAX_REPORTS)
                 iface->report_handler[val->report_id] = hay->receiver;
+
+            matched = true;
         }
     }
+
+    if (!matched)
+        DEBUG_PARSE("unhandled usage_page=0x%04x usage=0x%04x global_usage=0x%04x report_id=%d size=%d offset=%d",
+                    val->usage_page, val->usage, val->global_usage, val->report_id, val->size, val->offset);
 }
 
 int32_t extract_bit_variable(report_val_t *kbd, uint8_t *raw_report, int len, uint8_t *dst) {
