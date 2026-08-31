@@ -85,6 +85,42 @@ uint32_t log_ring_read(log_ring_t *r, uint8_t *out, uint32_t max) {
     return avail;
 }
 
+/* Reads at most one line. Returns the byte count read.
+   - If a '\n' occurs within the first min(used, max) bytes, reads up to and
+     including it, so the caller gets exactly one complete line.
+   - If no '\n' occurs and used > max, the message is longer than the
+     caller's window: reads max bytes so the caller can emit it in pieces.
+     The caller must then stay on this ring until a returned chunk ends in
+     '\n'.
+   - Otherwise returns 0, leaving the bytes in the ring for a later call.
+
+   Every message log_ring_write ever accepts is newline-terminated (DH_LOG
+   appends "\n"; ctrl_reply goes through dh_debug_printf("%s\n", ...)), and
+   log_ring_write is all-or-nothing, so a ring only ever holds complete,
+   newline-terminated messages back to back. The only reason a returned
+   chunk would ever NOT end in '\n' is a single message longer than max.
+
+   Scans with the same masked indexing log_ring_write/log_ring_read use,
+   then delegates the actual copy (and the wraparound-aware memcpy that
+   goes with it) to log_ring_read, so that logic stays in exactly one
+   place. This function never writes to the ring - consumer-side only,
+   same as log_ring_read. */
+uint32_t log_ring_read_line(log_ring_t *r, uint8_t *out, uint32_t max) {
+    uint32_t used = log_ring_used(r);
+    uint32_t scan = (used < max) ? used : max;
+    uint32_t mask = r->size - 1;
+
+    for (uint32_t k = 0; k < scan; k++) {
+        if (r->buf[(r->tail + k) & mask] == '\n')
+            return log_ring_read(r, out, k + 1);
+    }
+
+    if (used > max)
+        return log_ring_read(r, out, max);
+
+    return 0;
+}
+
 uint32_t log_ring_take_dropped(log_ring_t *r) {
     uint32_t n = r->dropped;
     r->dropped = 0;

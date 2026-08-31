@@ -60,12 +60,87 @@ static void test_free_accounting(void) {
     assert(log_ring_free(&ring) == 13);
 }
 
+static void test_read_line_single_short_line(void) {
+    setup();
+    uint8_t out[16] = {0};
+    assert(log_ring_write(&ring, (const uint8_t *)"hi\n", 3) == 3);
+    assert(log_ring_read_line(&ring, out, sizeof(out)) == 3);
+    assert(memcmp(out, "hi\n", 3) == 0);
+    assert(log_ring_used(&ring) == 0);
+}
+
+static void test_read_line_two_queued_returns_only_first(void) {
+    setup();
+    uint8_t out[16] = {0};
+    assert(log_ring_write(&ring, (const uint8_t *)"ab\n", 3) == 3);
+    assert(log_ring_write(&ring, (const uint8_t *)"cde\n", 4) == 4);
+    assert(log_ring_read_line(&ring, out, sizeof(out)) == 3);
+    assert(memcmp(out, "ab\n", 3) == 0);
+    assert(log_ring_used(&ring) == 4);
+
+    memset(out, 0, sizeof(out));
+    assert(log_ring_read_line(&ring, out, sizeof(out)) == 4);
+    assert(memcmp(out, "cde\n", 4) == 0);
+    assert(log_ring_used(&ring) == 0);
+}
+
+static void test_read_line_over_length_returns_max_no_newline(void) {
+    setup();
+    uint8_t out[8] = {0};
+    /* 16-byte ring: write exactly 16 bytes with no newline anywhere. A
+       real message this long would still be in progress (dh_debug_printf
+       caps single messages, but the ring itself has no such opinion), so
+       log_ring_read_line must hand back a bounded chunk rather than
+       blocking or scanning past what the caller asked for. */
+    assert(log_ring_write(&ring, (const uint8_t *)"0123456789ABCDEF", 16) == 16);
+    assert(log_ring_read_line(&ring, out, 8) == 8);
+    assert(memcmp(out, "01234567", 8) == 0);
+    assert(out[7] != '\n');
+    assert(log_ring_used(&ring) == 8);
+}
+
+static void test_read_line_partial_trailing_no_newline_returns_zero(void) {
+    setup();
+    uint8_t out[16] = {0};
+    /* used <= max and no newline anywhere yet: a message still being written
+       to the ring by its producer (or simply shorter than the ring can
+       hold so far). Must return 0 and leave the bytes for a later call,
+       not hand back a fragment. */
+    assert(log_ring_write(&ring, (const uint8_t *)"abc", 3) == 3);
+    assert(log_ring_read_line(&ring, out, sizeof(out)) == 0);
+    assert(log_ring_used(&ring) == 3);
+}
+
+static void test_read_line_wraparound(void) {
+    setup();
+    uint8_t out[16] = {0};
+
+    /* Push tail/head near the end of the 16-byte storage first. */
+    assert(log_ring_write(&ring, (const uint8_t *)"0123456789", 10) == 10);
+    assert(log_ring_read(&ring, out, 10) == 10);
+
+    /* Now write a line whose newline sits across the wraparound point:
+       storage has 10 bytes free contiguously at [10..15] then wraps to
+       [0..], and this write is 12 bytes with the terminator past the
+       wrap. */
+    memset(out, 0, sizeof(out));
+    assert(log_ring_write(&ring, (const uint8_t *)"ABCDEFGHIJK\n", 12) == 12);
+    assert(log_ring_read_line(&ring, out, sizeof(out)) == 12);
+    assert(memcmp(out, "ABCDEFGHIJK\n", 12) == 0);
+    assert(log_ring_used(&ring) == 0);
+}
+
 int main(void) {
     test_roundtrip();
     test_write_is_all_or_nothing();
     test_wraparound();
     test_partial_read();
     test_free_accounting();
+    test_read_line_single_short_line();
+    test_read_line_two_queued_returns_only_first();
+    test_read_line_over_length_returns_max_no_newline();
+    test_read_line_partial_trailing_no_newline_returns_zero();
+    test_read_line_wraparound();
     printf("log_ring: all tests passed\n");
     return 0;
 }

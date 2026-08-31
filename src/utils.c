@@ -227,13 +227,19 @@ static log_ring_t _log_rings[2];
    sustained output on one ring can never starve the other. */
 static uint8_t _drain_turn = 0;
 
-/* Ring index we are mid-line on (last chunk written did not end in '\n'),
-   or -1 if neither ring is mid-line. While set, only that ring is served -
-   see dh_log_drain. Without this, a core1 log line longer than 64 bytes
-   (dh_debug_printf allows up to 256) could be interrupted mid-write by a
-   chunk from core0's ring, e.g. a control-channel "<ok pong>" reply landing
-   inside a "HID:" line - which defeats line-oriented framing for a host
-   parser. */
+/* Ring index we are mid-line on, or -1 if neither ring is mid-line.
+   Every message a ring holds is complete and newline-terminated (see
+   log_ring_read_line in log_ring.c: log_ring_write is all-or-nothing, and
+   every producer - DH_LOG, ctrl_reply via dh_debug_printf - appends '\n').
+   So a chunk NOT ending in '\n' can only mean one thing: the message is
+   longer than the chunk buffer (dh_debug_printf caps a message at 256
+   bytes, and chunks here are read up to 64 bytes at a time, so at most 4
+   consecutive passes). _drain_locked pins the drain to that ring until it
+   finishes the line, so the other ring's bytes can never land inside it -
+   e.g. a control-channel "<ok pong>" reply splicing into the middle of a
+   "HID:" line. Because log_ring_read_line only ever returns a partial,
+   non-newline-terminated chunk for this one reason, the lock is bounded by
+   construction: it cannot outlive the over-length message that set it. */
 static int _drain_locked = -1;
 
 void dh_log_init(void) {
@@ -338,31 +344,40 @@ void dh_log_drain(void) {
         if (_drain_locked >= 0 && i != _drain_locked)
             break;
 
-        uint32_t dropped = log_ring_take_dropped(&_log_rings[i]);
+        /* Only report drops when not mid-line on this ring. A LOST note
+           is written straight to the endpoint, ahead of whatever
+           log_ring_read_line returns below; emitting it while locked to
+           this same ring would splice it in front of that ring's own
+           continuation bytes - landing in the middle of the very message
+           the lock exists to protect, which is the exact corruption this
+           function exists to prevent. */
+        if (_drain_locked < 0) {
+            uint32_t dropped = log_ring_take_dropped(&_log_rings[i]);
 
-        if (dropped) {
-            char note[64];
-            int  m = snprintf(note, sizeof(note), "[%" PRIu64 "] LOST: %lu bytes (core%d)\n",
-                              time_us_64() / 1000, (unsigned long)dropped, i);
+            if (dropped) {
+                char note[64];
+                int  m = snprintf(note, sizeof(note), "[%" PRIu64 "] LOST: %lu bytes (core%d)\n",
+                                  time_us_64() / 1000, (unsigned long)dropped, i);
 
-            /* snprintf returns the length it *would* have written; clamp it
-               and guard against a negative (encoding error) return before
-               using it as a byte count into a 64-byte stack buffer. */
-            if (m < 0)
-                m = 0;
-            else if (m > (int)sizeof(note) - 1)
-                m = (int)sizeof(note) - 1;
+                /* snprintf returns the length it *would* have written; clamp it
+                   and guard against a negative (encoding error) return before
+                   using it as a byte count into a 64-byte stack buffer. */
+                if (m < 0)
+                    m = 0;
+                else if (m > (int)sizeof(note) - 1)
+                    m = (int)sizeof(note) - 1;
 
-            /* Written straight to the CDC endpoint, NOT through log_ring_write:
-               core0 already owns the endpoint here, and core0 is not the
-               producer for ring 1 (core1's ring). Routing this through
-               log_ring_write(&_log_rings[i], ...) would make core0 a second
-               producer on core1's ring, breaking the single-producer/
-               single-consumer contract the ring depends on for its lock-free
-               head/tail arithmetic - on Cortex-M0+ (no LDREX/STREX) that is a
-               real, not theoretical, race. Do not "restore" that call. */
-            if (m > 0)
-                tud_cdc_n_write(0, (const uint8_t *)note, (uint32_t)m);
+                /* Written straight to the CDC endpoint, NOT through log_ring_write:
+                   core0 already owns the endpoint here, and core0 is not the
+                   producer for ring 1 (core1's ring). Routing this through
+                   log_ring_write(&_log_rings[i], ...) would make core0 a second
+                   producer on core1's ring, breaking the single-producer/
+                   single-consumer contract the ring depends on for its lock-free
+                   head/tail arithmetic - on Cortex-M0+ (no LDREX/STREX) that is a
+                   real, not theoretical, race. Do not "restore" that call. */
+                if (m > 0)
+                    tud_cdc_n_write(0, (const uint8_t *)note, (uint32_t)m);
+            }
         }
 
         uint32_t space = tud_cdc_n_write_available(0);
@@ -372,24 +387,28 @@ void dh_log_drain(void) {
 
         uint8_t  chunk[64];
         uint32_t want = (space < sizeof(chunk)) ? space : sizeof(chunk);
-        uint32_t got  = log_ring_read(&_log_rings[i], chunk, want);
+        uint32_t got  = log_ring_read_line(&_log_rings[i], chunk, want);
 
-        if (got) {
-            tud_cdc_n_write(0, chunk, got);
+        if (got == 0)
+            continue; /* no complete line ready on this ring yet */
 
-            if (chunk[got - 1] != '\n') {
-                /* Line continues past this chunk: stay locked to this ring
-                   and stop for this pass. The next dh_log_drain() call will
-                   pick up right where this one left off, on the same ring,
-                   so a long line is emitted correctly across several
-                   passes. */
-                _drain_locked = i;
-                tud_cdc_n_write_flush(0);
-                return;
-            }
+        tud_cdc_n_write(0, chunk, got);
 
-            _drain_locked = -1;
+        if (chunk[got - 1] != '\n') {
+            /* Over-length message: log_ring_read_line only ever returns a
+               chunk that doesn't end in '\n' when the message is longer
+               than "want" bytes (see log_ring_read_line's contract). Stay
+               locked to this ring and stop for this pass; the next
+               dh_log_drain() call resumes exactly where this one left
+               off, on the same ring, until a returned chunk finally ends
+               in '\n' - bounded to a handful of passes by
+               dh_debug_printf's 256-byte cap. */
+            _drain_locked = i;
+            tud_cdc_n_write_flush(0);
+            return;
         }
+
+        _drain_locked = -1;
     }
 
     _drain_turn ^= 1;

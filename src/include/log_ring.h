@@ -35,6 +35,20 @@ void     log_ring_init(log_ring_t *r, uint8_t *storage, uint32_t size);
 uint32_t log_ring_write(log_ring_t *r, const uint8_t *data, uint32_t len);
 
 uint32_t log_ring_read(log_ring_t *r, uint8_t *out, uint32_t max);
+
+/* Reads at most one line. Returns the byte count read.
+   - If a '\n' occurs within the first min(used, max) bytes, reads up to and
+     including it, so the caller gets exactly one complete line.
+   - If no '\n' occurs and used > max, the message is longer than the
+     caller's window: reads max bytes so the caller can emit it in pieces.
+     The caller must then stay on this ring until a returned chunk ends in
+     '\n'.
+   - Otherwise returns 0, leaving the bytes for a later call.
+   Every message log_ring_write accepts is newline-terminated and written
+   whole, so a chunk not ending in '\n' only ever means "message longer
+   than max", never a mid-message split by the ring itself. */
+uint32_t log_ring_read_line(log_ring_t *r, uint8_t *out, uint32_t max);
+
 uint32_t log_ring_used(const log_ring_t *r);
 uint32_t log_ring_free(const log_ring_t *r);
 
