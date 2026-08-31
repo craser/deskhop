@@ -107,7 +107,13 @@ static void cmd_bootsel(device_t *state, int argc, char **argv) {
        giving the stack a chance to service that poll, the reply never
        leaves the device. Spin for a bounded few milliseconds servicing
        both, then go - bounded so a host that never polls can't wedge us
-       here forever. */
+       here forever. Note that reset_usb_boot() below discards whatever is
+       still queued in the CDC TX FIFO at that point, which can now be up
+       to 512 bytes instead of 64 (see CFG_TUD_CDC_TX_BUFSIZE) - the
+       trailing-log-loss window on a bootsel grew with the FIFO. Net
+       effect is a wash: this spin also drains and ships more per
+       tud_task()/dh_log_drain() pass than before, and the "<ok bootsel>"
+       reply above is queued first, ahead of it. */
     uint64_t deadline = time_us_64() + 5000;
     while (time_us_64() < deadline) {
         tud_task();

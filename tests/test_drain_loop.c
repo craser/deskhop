@@ -34,6 +34,14 @@
  *      and starve usb_device_task, which shares this core.
  *   3. The loop also stops the instant the fake CDC FIFO runs out of room,
  *      independent of the line cap.
+ *   4. When a message is initially too long to fit in the available fake
+ *      CDC space, sets the lock (_drain_locked), and FIFO room then frees
+ *      up (simulated here by fake_refill - stands in for the real CDC
+ *      endpoint's IRQ-driven completion) DURING the same call, the locked
+ *      ring's line finishes draining in that one call rather than waiting
+ *      for a second dh_log_drain() invocation. This is precisely the
+ *      round-1 review fix: the over-length branch now `break`s the inner
+ *      ring loop instead of `return`ing out of the whole function.
  */
 #include <assert.h>
 #include <stdbool.h>
@@ -44,10 +52,17 @@
 
 /* ---- Fake CDC endpoint standing in for TinyUSB tud_cdc_n_*() ---- */
 
-#define FAKE_OUT_CAP 4096
+#define FAKE_OUT_CAP  4096
+#define FAKE_FIFO_CAP 512 /* mirrors CFG_TUD_CDC_TX_BUFSIZE */
+
 static uint8_t  fake_out[FAKE_OUT_CAP];
 static uint32_t fake_out_len;
-static uint32_t fake_space; /* what tud_cdc_n_write_available() reports */
+static uint32_t fake_space;  /* what tud_cdc_n_write_available() reports */
+static uint32_t fake_refill; /* bytes "freed" on every availability check -
+                                 stands in for the real CDC endpoint's
+                                 IRQ-driven completion freeing FIFO room
+                                 concurrently with dh_log_drain()'s own
+                                 execution. 0 unless a test opts in. */
 
 static bool tud_cdc_n_connected(int itf) {
     (void)itf;
@@ -56,6 +71,11 @@ static bool tud_cdc_n_connected(int itf) {
 
 static uint32_t tud_cdc_n_write_available(int itf) {
     (void)itf;
+    if (fake_refill) {
+        fake_space += fake_refill;
+        if (fake_space > FAKE_FIFO_CAP)
+            fake_space = FAKE_FIFO_CAP;
+    }
     return fake_space;
 }
 
@@ -109,7 +129,7 @@ static int drain_once(void) {
             if (space == 0)
                 break;
 
-            uint8_t  chunk[64];
+            uint8_t  chunk[256];
             uint32_t want = (space < sizeof(chunk)) ? space : sizeof(chunk);
             uint32_t got  = log_ring_read_line(&rings[i], chunk, want);
 
@@ -121,9 +141,12 @@ static int drain_once(void) {
             lines++;
 
             if (chunk[got - 1] != '\n') {
+                /* Round-1 fix: break the INNER ring loop, not return out of
+                   drain_once() entirely, so the outer while gets another
+                   iteration and can retry this same ring immediately - see
+                   src/utils.c's dh_log_drain for the full reasoning. */
                 drain_locked = i;
-                tud_cdc_n_write_flush(0);
-                return lines;
+                break;
             }
 
             drain_locked = -1;
@@ -149,6 +172,7 @@ static void setup(void) {
     drain_turn   = 0;
     drain_locked = -1;
     fake_out_len = 0;
+    fake_refill  = 0;
     memset(fake_out, 0, sizeof(fake_out));
 }
 
@@ -216,10 +240,47 @@ static void test_stops_when_cdc_space_exhausted(void) {
     assert(log_ring_used(&rings[1]) == 9 * 3);
 }
 
+/* Round-1 review fix, proven directly: a message that starts out too long
+   for the available fake CDC space sets the lock, but if room frees up
+   *during* the same call (fake_refill simulates the endpoint's IRQ-driven
+   completion), the whole line still finishes draining in this one call -
+   not the next. Under the pre-fix `return`-based branch, a single
+   drain_once() call here would have stopped after the first partial write,
+   leaving the ring only partially drained; asserting a fully-drained ring
+   and a cleared lock after exactly one call is what distinguishes the fix
+   from the bug. */
+static void test_locked_ring_completes_within_same_call_when_space_frees(void) {
+    setup();
+
+    uint8_t msg[200];
+    memset(msg, 'x', sizeof(msg));
+    msg[sizeof(msg) - 1] = '\n';
+    assert(log_ring_write(&rings[1], msg, sizeof(msg)) == sizeof(msg));
+
+    fake_space  = 50; /* far short of the 200-byte message up front */
+    fake_refill = 40; /* simulated room freed on each availability check */
+
+    int emitted = drain_once();
+
+    /* Assembling 200 bytes out of a 50-byte-and-trickling FIFO necessarily
+       takes more than one internal write - if it did not, this test
+       wouldn't be exercising the lock/retry path at all. */
+    assert(emitted >= 2);
+
+    /* The whole point: fully drained and unlocked after ONE drain_once()
+       call, not two. */
+    assert(log_ring_used(&rings[1]) == 0);
+    assert(drain_locked == -1);
+    assert(fake_out_len == sizeof(msg));
+    assert(fake_out[sizeof(msg) - 1] == '\n');
+    assert(memcmp(fake_out, msg, sizeof(msg)) == 0);
+}
+
 int main(void) {
     test_drains_multiple_lines_in_one_call();
     test_stops_at_cap_not_unbounded();
     test_stops_when_cdc_space_exhausted();
+    test_locked_ring_completes_within_same_call_when_space_frees();
     printf("drain_loop: all tests passed\n");
     return 0;
 }

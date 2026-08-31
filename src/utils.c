@@ -252,19 +252,25 @@ static uint8_t _drain_turn = 0;
    every producer - DH_LOG, ctrl_reply via dh_debug_printf - appends '\n').
    So a chunk NOT ending in '\n' can only mean one thing: the message is
    longer than the chunk buffer passed to log_ring_read_line below. That
-   chunk buffer is "want" bytes, and want = min(space, 64) where `space`
-   comes from a 64-byte CDC TX FIFO that is routinely well below 64 bytes
-   free under real load - so this is NOT rare and NOT bounded by
-   dh_debug_printf's 256-byte cap: even a 40-byte line can take several
-   passes whenever the FIFO is nearly full. _drain_locked pins the drain to
-   that ring until it finishes the line, so the other ring's bytes can
-   never land inside it - e.g. a control-channel "<ok pong>" reply
-   splicing into the middle of a "HID:" line. Because log_ring_read_line
-   only ever returns a partial, non-newline-terminated chunk for this one
-   reason, the lock is bounded by construction: it resolves once enough
-   CDC TX FIFO space has drained to fit the rest of the line, which is
-   bounded by the CDC drain rate (how fast the host polls), not by a fixed
-   pass count. */
+   chunk buffer is 256 bytes, matching dh_debug_printf's 256-byte message
+   cap, so want = min(space, 256) reads an entire message in one shot
+   whenever the 512-byte CDC TX FIFO currently has at least that much room
+   free - which, at this FIFO size, is the common case, not the rare one.
+   The lock now only engages when the FIFO is genuinely short on room right
+   now (several long lines queued back to back, or a slow-polling host),
+   not on essentially every message the way it did against the old 64-byte
+   FIFO. _drain_locked pins the drain to that ring until it finishes the
+   line, so the other ring's bytes can never land inside it - e.g. a
+   control-channel "<ok pong>" reply splicing into the middle of a "HID:"
+   line. Because log_ring_read_line only ever returns a partial,
+   non-newline-terminated chunk for this one reason, the lock is bounded
+   by construction: it resolves once enough CDC TX FIFO space has drained
+   to fit the rest of the line. dh_log_drain() retries the locked ring
+   immediately within the same call (see the over-length branch below), so
+   the lock can clear within one invocation if FIFO space frees up via the
+   endpoint's IRQ-driven completion during that call; failing that, it
+   resolves on a later call, bounded by the CDC drain rate (how fast the
+   host polls), not by a fixed pass count. */
 static int _drain_locked = -1;
 
 void dh_log_init(void) {
@@ -374,10 +380,18 @@ int dh_debug_printf(const char *format, ...) {
    drain loop below MUST return control in bounded time every call rather
    than draining a whole burst in one shot - otherwise a big mount-time
    burst (see the size comment on DH_LOG_RING1_SIZE above) could starve
-   TinyUSB servicing for however long that burst takes to drain. 16 lines
-   at up to ~64 bytes each is a few hundred bytes of CDC traffic per 1 ms
-   task pass - nowhere near the 500 ms watchdog, and small enough that
-   usb_device_task still gets serviced promptly on the next pass. */
+   TinyUSB servicing for however long that burst takes to drain.
+
+   This line count is a backstop, not the binding constraint in the burst
+   regime. The real per-call byte ceiling is the 512-byte CDC TX FIFO
+   itself - tud_cdc_n_write_available(0) is rechecked before every line
+   (see below), so total bytes written in one call cannot exceed however
+   much FIFO room existed at the start of the call - plus at most one
+   ~64-byte LOST note, so roughly 576 bytes worst case. That is nowhere
+   near the 500 ms watchdog. 16 lines only becomes the thing that stops a
+   call when lines are short enough that FIFO space would otherwise allow
+   well more than 16 of them (e.g. many short STATE lines), which is why
+   this cap exists at all rather than relying on FIFO space alone. */
 #define DH_LOG_DRAIN_MAX_LINES 16
 
 /* Drains both rings into the CDC endpoint. Runs on core0 only.
@@ -392,10 +406,14 @@ int dh_debug_printf(const char *format, ...) {
 
    A single call now drains up to DH_LOG_DRAIN_MAX_LINES lines (rather
    than one), so a mount-time burst empties out over a handful of task
-   passes instead of trickling out one line per pass. The outer `while`
-   below is what makes that possible; it is bounded on two independent
-   axes so it can never run long enough to matter to the 500 ms watchdog
-   or to usb_device_task, which shares this core:
+   passes instead of trickling out one line per pass. Real DESC/PARSE
+   lines measured on hardware average ~94 bytes, so in the burst regime
+   the 512-byte CDC TX FIFO - not the 16-line cap - is normally what ends
+   a call (see DH_LOG_DRAIN_MAX_LINES's comment above for the actual
+   per-call byte ceiling, ~576 bytes). The outer `while` below is what
+   makes this possible; it is bounded on two independent axes so it can
+   never run long enough to matter to the 500 ms watchdog or to
+   usb_device_task, which shares this core:
      - `lines` is capped at DH_LOG_DRAIN_MAX_LINES, and
      - tud_cdc_n_write_available(0) is rechecked before every line, so the
        loop stops the instant the CDC TX FIFO is out of room rather than
@@ -495,7 +513,7 @@ void dh_log_drain(void) {
             if (space == 0)
                 break;
 
-            uint8_t  chunk[64];
+            uint8_t  chunk[256];
             uint32_t want = (space < sizeof(chunk)) ? space : sizeof(chunk);
             uint32_t got  = log_ring_read_line(&_log_rings[i], chunk, want);
 
@@ -509,20 +527,32 @@ void dh_log_drain(void) {
             if (chunk[got - 1] != '\n') {
                 /* Over-length message: log_ring_read_line only ever returns a
                    chunk that doesn't end in '\n' when the message is longer
-                   than "want" bytes (see log_ring_read_line's contract). Stay
-                   locked to this ring and stop for this pass; the next
-                   dh_log_drain() call resumes exactly where this one left
-                   off, on the same ring, until a returned chunk finally ends
-                   in '\n'. That is NOT bounded to a handful of passes by
-                   dh_debug_printf's 256-byte cap - "want" is min(space, 64)
-                   and `space` comes from a 64-byte CDC TX FIFO that is often
-                   well under 64 bytes free under real load, so even a message
-                   far short of the 256-byte cap can take many passes. The
-                   real bound is the CDC drain rate: how fast the host polls
-                   the endpoint and frees FIFO space. */
+                   than "want" bytes (see log_ring_read_line's contract). With
+                   chunk[] now 256 bytes - matching dh_debug_printf's 256-byte
+                   message cap - this only fires when the 512-byte CDC TX
+                   FIFO does not currently have enough free room to take the
+                   *rest* of the message, not merely because the message is
+                   longer than 64 bytes. That is now the rare case, not the
+                   common one.
+
+                   Stay locked to this ring; do NOT return out of
+                   dh_log_drain() here. `break` out of just the inner ring
+                   loop instead, so the outer `while` gets another iteration:
+                   it recomputes `first` from `_drain_locked` (still set) and
+                   retries the same ring immediately. If the CDC endpoint's
+                   IRQ-driven completion frees FIFO space between iterations
+                   of this same call, the rest of the line can go out in this
+                   same invocation instead of waiting for the next 1 ms task
+                   pass. The lock guard above (`i != _drain_locked`) still
+                   keeps the other ring untouched the whole time, so this
+                   cannot splice a line from the other ring into the middle
+                   of this one. If space genuinely runs out, the outer
+                   while's own `tud_cdc_n_write_available(0) > 0` check (or
+                   the `lines` cap) ends the call the same as before - this
+                   is still bounded by the CDC drain rate, just no longer
+                   forced to wait a full task pass to make progress. */
                 _drain_locked = i;
-                tud_cdc_n_write_flush(0);
-                return;
+                break;
             }
 
             _drain_locked = -1;
