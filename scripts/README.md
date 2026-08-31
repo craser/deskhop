@@ -56,7 +56,7 @@ If serial device not found:
 4. Shows output file size
 
 **Output:**
-- Creates `build/deskhop.uf2` with debug logging enabled
+- Creates `build_debug/deskhop.uf2` with debug logging enabled
 
 **Requirements:**
 - Docker and docker-compose installed
@@ -148,7 +148,7 @@ Not supported directly. Use WSL2 or manual workflow.
 **Manual workflow:**
 1. Run `build-debug.sh` (in WSL2 or Git Bash with Docker)
 2. Press config mode hotkey
-3. Copy `build/deskhop.uf2` to the DESKHOP drive in Windows Explorer
+3. Copy `build_debug/deskhop.uf2` to the DESKHOP drive in Windows Explorer
 4. Use PuTTY or another terminal to connect to the COM port at 115200 baud
 
 ## Development Workflow
@@ -181,7 +181,7 @@ If you just want to verify compilation:
 If you already have a build and just want to flash:
 ```bash
 # Enter config mode manually: Left Ctrl + Right Shift + C + O
-cp build/deskhop.uf2 /Volumes/DESKHOP/
+cp build_debug/deskhop.uf2 /Volumes/DESKHOP/
 screen /dev/cu.usbmodem* 115200
 ```
 
@@ -274,7 +274,7 @@ When developing remotely, you can:
 ```bash
 # On build machine
 ./scripts/build-debug.sh
-scp build/deskhop.uf2 target-machine:~/
+scp build_debug/deskhop.uf2 target-machine:~/
 
 # On target machine
 # Enter config mode, then:

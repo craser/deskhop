@@ -138,7 +138,7 @@ If you want to build and flash separately:
 ./scripts/build-debug.sh
 
 # Flash manually (enter config mode first)
-cp build/deskhop.uf2 /Volumes/DESKHOP/
+cp build_debug/deskhop.uf2 /Volumes/DESKHOP/
 
 # Connect to serial
 screen /dev/cu.usbmodem* 115200

@@ -465,7 +465,7 @@ nc target-machine 1234
 |------|---------|
 | Build & Flash | `./scripts/flash-debug.sh` |
 | Build only | `./scripts/build-debug.sh` |
-| Flash manually | `cp build/deskhop.uf2 /Volumes/DESKHOP/` |
+| Flash manually | `cp build_debug/deskhop.uf2 /Volumes/DESKHOP/` |
 | Connect serial (macOS) | `screen /dev/cu.usbmodem* 115200` |
 | Connect serial (Linux) | `screen /dev/ttyACM0 115200` |
 | Exit screen | `Ctrl+A` then `K` |

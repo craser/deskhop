@@ -19,7 +19,7 @@ SERIAL_DEVICE="/dev/cu.usbmodem*"
 echo -e "${GREEN}Step 1: Building debug firmware...${NC}"
 ./scripts/build-debug.sh
 
-if [ ! -f "build/deskhop.uf2" ]; then
+if [ ! -f "build_debug/deskhop.uf2" ]; then
     echo -e "${RED}ERROR: Build failed, deskhop.uf2 not found${NC}"
     exit 1
 fi
@@ -56,7 +56,7 @@ echo ""
 
 # Step 4: Copy firmware
 echo -e "${GREEN}Step 4: Flashing firmware...${NC}"
-cp build/deskhop.uf2 "$MOUNT_PATH/"
+cp build_debug/deskhop.uf2 "$MOUNT_PATH/"
 sync
 
 if [ $? -ne 0 ]; then
