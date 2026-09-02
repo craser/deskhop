@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
@@ -247,6 +248,113 @@ class TestParseIoreg(unittest.TestCase):
         self.assertEqual(len(boards), 1)
         self.assertEqual(boards[0]["serial"], "CONFIG123")
         self.assertEqual(boards[0]["tty"], "/dev/cu.usbmodem6666")
+
+
+from dhctl_lib.board import Board
+
+
+class FakeBoard(Board):
+    """Board with the serial I/O replaced by a scripted line source."""
+
+    def __init__(self, lines):
+        super().__init__(tty="/dev/null", serial="FAKE")
+        self._scripted = list(lines)
+        self.sent = []
+
+    def open(self):
+        pass
+
+    def close(self):
+        pass
+
+    def send(self, cmd):
+        self.sent.append(cmd)
+
+    def _next_line(self, deadline):
+        if self._scripted:
+            return self._scripted.pop(0)
+        return None
+
+
+class TestBoardCommand(unittest.TestCase):
+    def test_command_returns_ok_reply(self):
+        b = FakeBoard(["<ok pong>"])
+        r = b.command("ping")
+        self.assertTrue(r.ok)
+        self.assertEqual(b.sent, ["ping"])
+
+    def test_command_parses_block(self):
+        b = FakeBoard(["<begin whoami>", "role=B", "build_id=deadbee", "<end whoami>"])
+        r = b.command("whoami")
+        self.assertEqual(r.as_dict()["role"], "B")
+        self.assertEqual(r.as_dict()["build_id"], "deadbee")
+
+    def test_command_skips_interleaved_log_lines(self):
+        b = FakeBoard(["[1] USB: something", "<ok pong>"])
+        r = b.command("ping")
+        self.assertTrue(r.ok)
+
+    def test_command_times_out_to_none(self):
+        b = FakeBoard([])
+        self.assertIsNone(b.command("ping", timeout=0.01))
+
+    def test_identify_populates_attributes(self):
+        b = FakeBoard(["<begin whoami>", "role=A", "version=170",
+                       "build_id=abc1234", "<end whoami>"])
+        self.assertTrue(b.identify())
+        self.assertEqual(b.role, "A")
+        self.assertEqual(b.build_id, "abc1234")
+        self.assertEqual(b.version, "170")
+
+    def test_identify_populates_board_id(self):
+        """Amendment 1 (Ruling D): identify() must also capture board_id."""
+        b = FakeBoard(["<begin whoami>", "role=A", "version=170",
+                       "build_id=abc1234", "board_id=E6636825933CA036",
+                       "<end whoami>"])
+        self.assertTrue(b.identify())
+        self.assertEqual(b.board_id, "E6636825933CA036")
+
+
+class TestNextLineOSError(unittest.TestCase):
+    """Amendment 2: a reboot mid-read raises OSError (Errno 6, not just
+    EAGAIN/EWOULDBLOCK) on the now-invalid fd. That must look like a clean
+    end-of-stream (None), not propagate as a traceback, while a plain
+    BlockingIOError (no data yet) must keep waiting until the deadline."""
+
+    def test_oserror_is_treated_as_end_of_stream(self):
+        b = Board(tty="/dev/null", serial="FAKE")
+        b._fd = 99  # never actually used; os.read is monkeypatched below
+
+        def fake_read(fd, n):
+            raise OSError(6, "Device not configured")
+
+        import dhctl_lib.board as board_mod
+        orig_read = board_mod.os.read
+        board_mod.os.read = fake_read
+        try:
+            line = b._next_line(time.time() + 1.0)
+        finally:
+            board_mod.os.read = orig_read
+        self.assertIsNone(line)
+
+    def test_blocking_io_error_keeps_waiting_until_deadline(self):
+        b = Board(tty="/dev/null", serial="FAKE")
+        b._fd = 99
+
+        def fake_read(fd, n):
+            raise BlockingIOError()
+
+        import dhctl_lib.board as board_mod
+        orig_read = board_mod.os.read
+        board_mod.os.read = fake_read
+        try:
+            start = time.time()
+            line = b._next_line(start + 0.05)
+        finally:
+            board_mod.os.read = orig_read
+        elapsed = time.time() - start
+        self.assertIsNone(line)
+        self.assertGreaterEqual(elapsed, 0.04)
 
 
 if __name__ == "__main__":
