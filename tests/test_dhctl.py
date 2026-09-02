@@ -361,6 +361,7 @@ class TestBoardOpenIdempotent(unittest.TestCase):
         orig_open = board_mod.os.open
         orig_close = board_mod.os.close
         orig_set_line_settings = board_mod.set_line_settings
+        orig_flock = board_mod.fcntl.flock
 
         fd_counter = [100]
 
@@ -375,6 +376,11 @@ class TestBoardOpenIdempotent(unittest.TestCase):
         board_mod.os.open = fake_open
         board_mod.os.close = fake_close
         board_mod.set_line_settings = lambda tty, baud: None
+        # These fd numbers are fabricated (not real descriptors), so a
+        # real fcntl.flock() call against them would raise EBADF -- this
+        # test is about the open/close ordering, not the tty lock (see
+        # TestBoardTtyLock for that), so the lock itself is a no-op here.
+        board_mod.fcntl.flock = lambda fd, op: None
         try:
             b.open()
             first_fd = b._fd
@@ -384,6 +390,7 @@ class TestBoardOpenIdempotent(unittest.TestCase):
             board_mod.os.open = orig_open
             board_mod.os.close = orig_close
             board_mod.set_line_settings = orig_set_line_settings
+            board_mod.fcntl.flock = orig_flock
 
         self.assertNotEqual(first_fd, second_fd)
         # The first fd must have been closed before the second was opened,
@@ -407,30 +414,133 @@ class TestBoardOpenIdempotent(unittest.TestCase):
         import dhctl_lib.board as board_mod
         orig_open = board_mod.os.open
         orig_set_line_settings = board_mod.set_line_settings
+        orig_flock = board_mod.fcntl.flock
         board_mod.os.open = lambda path, flags: 55
         board_mod.set_line_settings = lambda tty, baud: None
+        # fd 55 is fabricated, not a real descriptor -- see the comment in
+        # test_open_closes_existing_fd_first above.
+        board_mod.fcntl.flock = lambda fd, op: None
         try:
             b.open()
         finally:
             board_mod.os.open = orig_open
             board_mod.set_line_settings = orig_set_line_settings
+            board_mod.fcntl.flock = orig_flock
 
         self.assertEqual(b._fd, 55)
 
 
+class TestBoardTtyLock(unittest.TestCase):
+    """Finding F6 (final review): docs/dev-loop.md claims "dhctl refuses
+    to start a second capture against a board already in use", but nothing
+    actually enforced that across separate processes -- only
+    _check_no_shared_tty's within-one-process check, which discover()'s
+    per-role keying makes unreachable in practice. Two concurrent `dhctl
+    log` invocations against the same board used to both succeed and
+    silently steal each other's bytes.
+
+    Board.open() now takes an OS-level advisory lock (flock) on the tty
+    fd, tied to the open file description rather than to anything on
+    disk -- so it can never be left stale: the kernel releases it the
+    instant the fd is closed, including on a crash, with nothing for a
+    human to clean up. Uses a plain temp file rather than a real tty,
+    since flock works identically on any fd and this avoids needing real
+    hardware."""
+
+    def test_second_open_on_same_tty_is_refused_while_first_is_open(self):
+        import dhctl_lib.board as board_mod
+        with tempfile.NamedTemporaryFile() as tmp:
+            orig_set_line_settings = board_mod.set_line_settings
+            board_mod.set_line_settings = lambda tty, baud: None
+            a = Board(tty=tmp.name, serial="A")
+            b = Board(tty=tmp.name, serial="B")
+            try:
+                a.open()
+                with self.assertRaises(board_mod.BoardBusyError):
+                    b.open()
+                # A refused open must not leave a half-open fd behind.
+                self.assertIsNone(b._fd)
+            finally:
+                a.close()
+                b.close()
+                board_mod.set_line_settings = orig_set_line_settings
+
+    def test_lock_is_released_as_soon_as_the_holder_closes(self):
+        """A lock that outlived its holder would wedge the tool -- the
+        whole point of using flock (kernel-released on close, including on
+        a crash) rather than e.g. a lockfile is that this cannot happen.
+        Confirms a new open() succeeds immediately after close(), with no
+        stale state and no manual cleanup."""
+        import dhctl_lib.board as board_mod
+        with tempfile.NamedTemporaryFile() as tmp:
+            orig_set_line_settings = board_mod.set_line_settings
+            board_mod.set_line_settings = lambda tty, baud: None
+            a = Board(tty=tmp.name, serial="A")
+            b = Board(tty=tmp.name, serial="B")
+            try:
+                a.open()
+                a.close()
+                b.open()  # must not raise
+            finally:
+                a.close()
+                b.close()
+                board_mod.set_line_settings = orig_set_line_settings
+
+    def test_boards_on_different_ttys_are_unaffected(self):
+        import dhctl_lib.board as board_mod
+        with tempfile.NamedTemporaryFile() as tmp_a, \
+             tempfile.NamedTemporaryFile() as tmp_b:
+            orig_set_line_settings = board_mod.set_line_settings
+            board_mod.set_line_settings = lambda tty, baud: None
+            a = Board(tty=tmp_a.name, serial="A")
+            b = Board(tty=tmp_b.name, serial="B")
+            try:
+                a.open()
+                b.open()  # must not raise -- distinct ttys, distinct locks
+            finally:
+                a.close()
+                b.close()
+                board_mod.set_line_settings = orig_set_line_settings
+
+
 class TestReadLines(unittest.TestCase):
     """Finding 6 (review round 1): read_lines() had no direct test; its
-    behaviour was only inferred from _next_line's tests."""
+    behaviour was only inferred from _next_line's tests.
 
-    def test_read_lines_yields_all_lines(self):
-        b = FakeBoard(["line1", "line2", "line3"])
-        self.assertEqual(
-            list(b.read_lines(timeout=1.0)), ["line1", "line2", "line3"])
+    Uses the real Board (not FakeBoard, whose scripted _next_line ignores
+    `deadline` entirely) with os.read monkeypatched, since Finding F2's fix
+    makes read_lines()'s behaviour depend on whether the real deadline has
+    actually been reached -- something only the real _next_line/read_lines
+    plumbing can exercise faithfully."""
 
-    def test_read_lines_terminates_cleanly_when_stream_dies_mid_iteration(self):
-        """A stream that ends mid-iteration (e.g. OSError from a board
-        reboot) must end the generator cleanly -- yielding whatever was
-        already buffered, then stopping without raising."""
+    def test_read_lines_yields_all_lines_then_ends_cleanly_at_deadline(self):
+        b = Board(tty="/dev/null", serial="FAKE")
+        b._fd = 99
+        b._buf = b"line1\nline2\nline3\n"
+
+        def fake_read(fd, n):
+            # No more data ever arrives; the board is still fine, the
+            # window just runs out.
+            raise BlockingIOError()
+
+        import dhctl_lib.board as board_mod
+        orig_read = board_mod.os.read
+        board_mod.os.read = fake_read
+        try:
+            lines = list(b.read_lines(timeout=0.05))
+        finally:
+            board_mod.os.read = orig_read
+
+        self.assertEqual(lines, ["line1", "line2", "line3"])
+
+    def test_read_lines_raises_streamended_when_stream_dies_before_deadline(self):
+        """Finding F2 (final review): a stream that ends mid-iteration
+        (OSError, e.g. a board reset/unplug) well before the requested
+        window elapses must NOT end the generator cleanly as if the
+        capture simply finished on schedule -- that's exactly what let a
+        board that vanished 2s into a 60s capture report as a complete,
+        honest 60s recording. It must raise StreamEnded instead, after
+        yielding whatever was already buffered."""
         b = Board(tty="/dev/null", serial="FAKE")
         b._fd = 99
         b._buf = b"line1\nline2\n"
@@ -442,7 +552,10 @@ class TestReadLines(unittest.TestCase):
         orig_read = board_mod.os.read
         board_mod.os.read = fake_read
         try:
-            lines = list(b.read_lines(timeout=1.0))
+            gen = b.read_lines(timeout=60.0)
+            lines = [next(gen), next(gen)]
+            with self.assertRaises(board_mod.StreamEnded):
+                next(gen)
         finally:
             board_mod.os.read = orig_read
 
@@ -527,6 +640,41 @@ class TestDiscoverErrorHandling(unittest.TestCase):
 
         self.assertEqual(result, {})
 
+    def test_busy_board_raises_clear_discovery_error_not_silently_skipped(self):
+        """Finding F6: a board whose tty is already locked by another
+        process is NOT the same situation as an ordinary hotplug race --
+        the board really is there, just already open elsewhere. It must
+        not be silently folded into "board not found" the way a vanished
+        board is; discover() must surface it as its own clear error."""
+        import dhctl_lib.board as board_mod
+
+        orig_find_boards = discover_mod.find_boards
+        orig_set_line_settings = board_mod.set_line_settings
+        orig_open = board_mod.os.open
+        orig_close = board_mod.os.close
+        orig_flock = board_mod.fcntl.flock
+
+        def fake_flock(fd, op):
+            raise OSError(11, "Resource temporarily unavailable")
+
+        discover_mod.find_boards = lambda: [
+            {"serial": "S1", "tty": "/dev/cu.usbmodemBUSY"}]
+        board_mod.set_line_settings = lambda tty, baud: None
+        board_mod.os.open = lambda path, flags: 77
+        board_mod.os.close = lambda fd: None
+        board_mod.fcntl.flock = fake_flock
+        try:
+            with self.assertRaises(discover_mod.DiscoveryError) as ctx:
+                discover_mod.discover()
+        finally:
+            discover_mod.find_boards = orig_find_boards
+            board_mod.set_line_settings = orig_set_line_settings
+            board_mod.os.open = orig_open
+            board_mod.os.close = orig_close
+            board_mod.fcntl.flock = orig_flock
+
+        self.assertIn("already open", str(ctx.exception))
+
     def test_duplicate_role_closes_all_boards_before_raising(self):
         """When two boards both report the same role, every Board already
         opened -- including the duplicate that triggered the error --
@@ -545,7 +693,7 @@ class TestDiscoverErrorHandling(unittest.TestCase):
             def close(self):
                 closed.append(self.tty)
 
-            def identify(self):
+            def identify(self, timeout=2.0):
                 self.role = "A"  # both boards claim role A
                 return True
 
@@ -584,7 +732,7 @@ class TestDiscoverErrorHandling(unittest.TestCase):
             def close(self):
                 closed.append(self.tty)
 
-            def identify(self):
+            def identify(self, timeout=2.0):
                 self.role = "A"
                 return True
 
@@ -604,7 +752,8 @@ class TestDiscoverErrorHandling(unittest.TestCase):
         self.assertEqual(closed, ["/dev/cu.one"])
 
 
-from dhctl_lib.build import format_build_id
+import dhctl_lib.build as build_mod
+from dhctl_lib.build import format_build_id, BuildError
 
 
 class TestBuildId(unittest.TestCase):
@@ -613,6 +762,60 @@ class TestBuildId(unittest.TestCase):
 
     def test_dirty_tree_is_marked(self):
         self.assertEqual(format_build_id("abc1234", dirty=True), "abc1234-dirty")
+
+
+class TestReadBuildId(unittest.TestCase):
+    """Finding F4 (final review): `flash --skip-build` used to re-derive
+    the build id from git_build_id(), which describes the CURRENT working
+    tree rather than whatever tree actually produced the already-built
+    .uf2. build() now records the id it used alongside the artifact, and
+    read_build_id() is what --skip-build reads back instead."""
+
+    def test_reads_back_what_was_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "build_id")
+            with open(path, "w") as fh:
+                fh.write("abc1234-dirty\n")
+
+            orig = build_mod.BUILD_ID_PATH
+            build_mod.BUILD_ID_PATH = path
+            try:
+                self.assertEqual(build_mod.read_build_id(), "abc1234-dirty")
+            finally:
+                build_mod.BUILD_ID_PATH = orig
+
+    def test_missing_file_raises_build_error_not_silent_fallback(self):
+        """Finding F4 explicitly: a missing recorded id must fail loudly,
+        never silently fall back to git_build_id() -- that fallback is
+        exactly the bug being fixed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "does-not-exist", "build_id")
+
+            orig = build_mod.BUILD_ID_PATH
+            build_mod.BUILD_ID_PATH = path
+            try:
+                with self.assertRaises(BuildError):
+                    build_mod.read_build_id()
+            finally:
+                build_mod.BUILD_ID_PATH = orig
+
+
+class TestGitBuildIdErrorHandling(unittest.TestCase):
+    """Finding F4 (bundled): cmd_flash --skip-build calls git_build_id()
+    outside any try/except (it now calls read_build_id() instead, but
+    git_build_id() is still used by `build()` and is reachable from a
+    plain `dhctl build`), so a git failure must raise the same BuildError
+    every other failure in this module raises -- never a bare
+    subprocess.CalledProcessError traceback."""
+
+    def test_git_failure_becomes_build_error(self):
+        def fake_run(cmd, **kwargs):
+            raise subprocess.CalledProcessError(128, cmd)
+
+        with mock.patch.object(build_mod.subprocess, "run",
+                                side_effect=fake_run):
+            with self.assertRaises(BuildError):
+                build_mod.git_build_id()
 
 
 from unittest import mock
@@ -1461,6 +1664,67 @@ class TestCapture(unittest.TestCase):
         self.assertIsNotNone(result.error)
 
 
+class TestCaptureDetectsBoardVanishingMidCapture(unittest.TestCase):
+    """Finding F2 (final review), end to end: board.py's read_lines() used
+    to return cleanly (no exception) both when the requested window
+    genuinely elapsed AND when the underlying stream died via OSError --
+    e.g. a board watchdog-reset mid-capture. That made a capture cut short
+    by a vanishing board indistinguishable from one that simply finished
+    on schedule: lost=0, error=None, is_complete()==True, for a log that
+    silently stops after a fraction of the requested duration.
+
+    Uses a real Board (read_lines()/_next_line() NOT overridden) with
+    os.read monkeypatched against wall-clock phases, rather than
+    FakeLogBoard (whose scripted read_lines() bypasses _next_line and so
+    the pre-fix generic exception handling in _pump already reported it
+    correctly -- see test_pump_exception_is_recorded_on_result_not_swallowed
+    above). This test exercises the actual fix in board.py, not just the
+    pre-existing safety net in logcap.py.
+    """
+
+    def test_board_dying_seconds_into_a_much_longer_capture_is_incomplete(self):
+        class _RealReadLinesBoard(Board):
+            def open(self):
+                pass
+
+            def close(self):
+                pass
+
+            def command(self, cmd, timeout=2.0):
+                return Reply(ok=True)
+
+        board = _RealReadLinesBoard(tty="/dev/cu.fakeA", serial="FAKE-A")
+        board.role = "A"
+        board._fd = 99
+
+        # Phase 1 (~0.3s): drain's settle window -- no data, board fine,
+        # BlockingIOError every attempt so the deadline is reached
+        # cleanly. Phase 2: the stream is dead (OSError) for the rest of
+        # the test -- simulating the board vanishing right as the actual
+        # (duration=5.0s) recording phase begins, nowhere near its end.
+        start = time.monotonic()
+
+        def fake_read(fd, n):
+            if time.monotonic() - start < 0.35:
+                raise BlockingIOError()
+            raise OSError(6, "Device not configured")
+
+        import dhctl_lib.board as board_mod
+        orig_read = board_mod.os.read
+        board_mod.os.read = fake_read
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                results = capture({"A": board}, out_dir=tmp, categories=[],
+                                   duration=5.0)
+        finally:
+            board_mod.os.read = orig_read
+
+        result = results["A"]
+        self.assertFalse(result.is_complete())
+        self.assertIsNotNone(result.error)
+        self.assertIsNone(result.lost)
+
+
 class TestCaptureResultIsComplete(unittest.TestCase):
     """Finding (review round 2): `.lost = None` on a dead stream was an
     improvement over the stale-0 bug, but None is falsy in Python exactly
@@ -1673,6 +1937,108 @@ class TestBoardsClosedOnEveryPath(unittest.TestCase):
         self.assertTrue(b.closed)
 
 
+class TestCmdFlashSkipBuild(unittest.TestCase):
+    """Finding F4 (final review): `flash --skip-build` used to call
+    git_build_id() fresh, which describes the CURRENT working tree, not
+    necessarily the tree that produced the already-built .uf2. Edit one
+    file after building (still "clean" relative to nothing, but the image
+    on disk now differs from what git reports) and the expected id no
+    longer matches what the board correctly reports, so flash_board()
+    raises a false "the flash did not take effect" -- aborting before the
+    second board. --skip-build now reads back the id build() itself
+    recorded (buildmod.read_build_id()) instead."""
+
+    def test_skip_build_uses_read_build_id_not_git_build_id(self):
+        a = _FakeCommandsBoard("A", build_id="recorded123")
+        b = _FakeCommandsBoard("B", build_id="recorded123")
+
+        with mock.patch.object(commands_mod.buildmod, "read_build_id",
+                                return_value="recorded123") as read_mock, \
+             mock.patch.object(commands_mod.buildmod, "git_build_id",
+                                side_effect=AssertionError(
+                                    "skip-build must not re-derive from "
+                                    "git")), \
+             mock.patch.object(commands_mod, "require",
+                                return_value={"A": a, "B": b}), \
+             mock.patch.object(commands_mod.flashmod, "flash_board",
+                                return_value=None):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = commands_mod.cmd_flash(
+                    argparse.Namespace(board="both", skip_build=True))
+
+        self.assertEqual(rc, 0)
+        read_mock.assert_called_once()
+
+    def test_skip_build_with_no_recorded_id_fails_cleanly_not_via_git(self):
+        """FIX requirement, explicit: if the recorded id is missing,
+        --skip-build must fail with a clear message telling the user to
+        build first -- never silently fall back to git_build_id()."""
+        with mock.patch.object(commands_mod.buildmod, "read_build_id",
+                                side_effect=commands_mod.buildmod.BuildError(
+                                    "no recorded build id")), \
+             mock.patch.object(commands_mod, "require",
+                                side_effect=AssertionError(
+                                    "must fail before touching hardware")):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = commands_mod.cmd_flash(
+                    argparse.Namespace(board="both", skip_build=True))
+
+        self.assertEqual(rc, 1)
+        self.assertIn("BUILD FAILED", err.getvalue())
+        # git_build_id() wrapping its own CalledProcessError in BuildError
+        # (the F4 BUNDLE item) is covered directly by
+        # TestGitBuildIdErrorHandling.test_git_failure_becomes_build_error.
+
+
+class TestCmdSessionUsesFlashedBuildId(unittest.TestCase):
+    """Finding F9 (final review): cmd_session used to call git_build_id()
+    again for session.json after cmd_flash already determined (and built)
+    one. If the tree changes in the gap between the two calls, the
+    recorded metadata would describe a DIFFERENT tree than the firmware
+    actually flashed. Reading back buildmod.read_build_id() -- the id
+    build() recorded for the flash cmd_flash just performed -- instead of
+    re-deriving means session.json always describes what's actually
+    running."""
+
+    def test_session_json_records_the_flashed_build_id(self):
+        a = _FakeCommandsBoard("A", build_id="flashed789")
+        b = _FakeCommandsBoard("B", build_id="flashed789")
+        written = {}
+
+        class _Ctx:
+            def __enter__(self_inner):
+                return self_inner
+            def __exit__(self_inner, *exc):
+                return False
+            def write(self_inner, s):
+                written["data"] = written.get("data", "") + s
+
+        with mock.patch.object(commands_mod, "cmd_flash", return_value=0), \
+             mock.patch.object(commands_mod, "require",
+                                return_value={"A": a, "B": b}), \
+             mock.patch.object(commands_mod.logcap, "session_dir",
+                                return_value="/tmp/fake-session"), \
+             mock.patch.object(commands_mod.buildmod, "read_build_id",
+                                return_value="flashed789") as read_mock, \
+             mock.patch.object(commands_mod.buildmod, "git_build_id",
+                                side_effect=AssertionError(
+                                    "session must not re-derive from git")), \
+             mock.patch.object(commands_mod.logcap, "capture",
+                                return_value={
+                                    "A": CaptureResult(path="/tmp/a.log"),
+                                    "B": CaptureResult(path="/tmp/b.log"),
+                                }), \
+             mock.patch("builtins.open", lambda *a_, **kw_: _Ctx()):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = commands_mod.cmd_session(argparse.Namespace(
+                    name="t", cat="usb,state", duration=5.0))
+
+        self.assertEqual(rc, 0)
+        read_mock.assert_called_once()
+        self.assertIn('"git_sha": "flashed789"', written.get("data", ""))
+
+
 class TestCaptureResultSurfacedByCLI(unittest.TestCase):
     """Amendment 1: capture() returns {role: CaptureResult}, not {role:
     path}, and a result that is not is_complete() (lost bytes, or a dead
@@ -1781,7 +2147,7 @@ class TestSessionReadyOrdering(unittest.TestCase):
              mock.patch.object(commands_mod, "require", return_value=boards), \
              mock.patch.object(commands_mod.logcap, "session_dir",
                                 return_value="/tmp/fake-session"), \
-             mock.patch.object(commands_mod.buildmod, "git_build_id",
+             mock.patch.object(commands_mod.buildmod, "read_build_id",
                                 return_value="deadbeef"), \
              mock.patch.object(commands_mod.logcap, "capture",
                                 side_effect=fake_capture), \
@@ -1860,6 +2226,38 @@ class TestDurationValidation(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("--duration", err.getvalue())
 
+    def test_cmd_log_rejects_infinite_duration(self):
+        """Finding F3 (final review, promoted from deferred): `duration <=
+        0` is False for both inf and nan, so `--duration inf` slipped
+        through the old check entirely. deadline = time.time() + inf is
+        never reached, _pump's thread never returns, and capture()'s
+        t.join() (no timeout of its own) hangs forever -- in a tool whose
+        headline guarantee is that it never blocks. This must be rejected
+        exactly like a non-positive duration, before any hardware is
+        touched."""
+        with mock.patch.object(commands_mod, "require",
+                                side_effect=self._must_not_be_called):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = commands_mod.cmd_log(argparse.Namespace(
+                    board="B", cat="usb", duration=float("inf"), name="t",
+                    echo=False))
+        self.assertEqual(rc, 2)
+        self.assertIn("--duration", err.getvalue())
+
+    def test_cmd_log_rejects_nan_duration(self):
+        """nan also passes `duration <= 0` (nan compares False against
+        everything), so it needs the same explicit rejection as inf."""
+        with mock.patch.object(commands_mod, "require",
+                                side_effect=self._must_not_be_called):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = commands_mod.cmd_log(argparse.Namespace(
+                    board="B", cat="usb", duration=float("nan"), name="t",
+                    echo=False))
+        self.assertEqual(rc, 2)
+        self.assertIn("--duration", err.getvalue())
+
     def test_cmd_log_accepts_positive_duration(self):
         """Sanity check: the new validation must not reject legitimate
         input."""
@@ -1900,6 +2298,21 @@ class TestDurationValidation(unittest.TestCase):
             with contextlib.redirect_stderr(err):
                 rc = commands_mod.cmd_session(argparse.Namespace(
                     name="t", cat="usb,state", duration=0.0))
+        self.assertEqual(rc, 2)
+        self.assertIn("--duration", err.getvalue())
+
+    def test_cmd_session_rejects_infinite_duration_before_flashing(self):
+        """Finding F3: `session --duration inf` must be rejected before
+        the flash that follows, exactly like a non-positive duration --
+        not left to hang the whole tool at the capture() stage."""
+        with mock.patch.object(commands_mod, "cmd_flash",
+                                side_effect=self._must_not_be_called), \
+             mock.patch.object(commands_mod, "require",
+                                side_effect=self._must_not_be_called):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = commands_mod.cmd_session(argparse.Namespace(
+                    name="t", cat="usb,state", duration=float("inf")))
         self.assertEqual(rc, 2)
         self.assertIn("--duration", err.getvalue())
 
@@ -1988,6 +2401,56 @@ class TestDoctorExitContract(unittest.TestCase):
                 rc = commands_mod.cmd_doctor(argparse.Namespace())
         self.assertNotEqual(rc, 0)
         self.assertIn("screen session", out.getvalue())
+
+    def test_missing_docker_binary_reports_failure_not_traceback(self):
+        """Finding F7 (final review): `docker ps` is only guarded by
+        shutil.which("docker-compose"), which says nothing about whether
+        the separate `docker` CLI binary exists (e.g. Compose v2 packaged
+        without it). Unguarded, that raises FileNotFoundError -- doctor's
+        contract is an exit code, never a traceback."""
+        a = _FakeCommandsBoard("A", build_id="same")
+        b = _FakeCommandsBoard("B", build_id="same")
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:1] == ["docker"]:
+                raise FileNotFoundError(2, "No such file or directory", "docker")
+            return mock.Mock(returncode=0, stdout="")
+
+        with mock.patch.object(commands_mod.shutil, "which",
+                                return_value="/usr/bin/docker-compose"), \
+             mock.patch.object(commands_mod.subprocess, "run",
+                                side_effect=fake_run), \
+             mock.patch.object(commands_mod, "discover",
+                                return_value={"A": a, "B": b}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = commands_mod.cmd_doctor(argparse.Namespace())
+        self.assertNotEqual(rc, 0)
+        self.assertIn("docker", out.getvalue().lower())
+
+    def test_missing_screen_binary_does_not_crash(self):
+        """Finding F7: a stripped-down image without `screen` installed
+        must not crash this check either -- it only narrows a diagnostic,
+        so (unlike the docker case) it must not by itself fail the
+        otherwise-healthy environment."""
+        a = _FakeCommandsBoard("A", build_id="same")
+        b = _FakeCommandsBoard("B", build_id="same")
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:1] == ["screen"]:
+                raise FileNotFoundError(2, "No such file or directory", "screen")
+            return mock.Mock(returncode=0, stdout="")
+
+        with mock.patch.object(commands_mod.shutil, "which",
+                                return_value="/usr/bin/docker-compose"), \
+             mock.patch.object(commands_mod.subprocess, "run",
+                                side_effect=fake_run), \
+             mock.patch.object(commands_mod, "discover",
+                                return_value={"A": a, "B": b}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = commands_mod.cmd_doctor(argparse.Namespace())
+        self.assertEqual(rc, 0)
 
 
 if __name__ == "__main__":

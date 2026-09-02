@@ -22,6 +22,7 @@ building the modules this CLI assembles:
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -52,7 +53,8 @@ def build_parser():
 
     l = sub.add_parser("log", help="capture logs to a file")
     l.add_argument("--board", choices=["A", "B", "both"], default="both")
-    l.add_argument("--cat", default="", help="comma-separated categories to enable")
+    l.add_argument("--cat", default="usb,state",
+                   help="comma-separated categories to enable")
     l.add_argument("--duration", type=float, default=30.0)
     l.add_argument("--name", default="capture")
     l.add_argument("--echo", action="store_true", help="also print to stdout")
@@ -81,7 +83,8 @@ def _close_all(boards):
 
 
 def _validate_duration(duration):
-    """Rejects a non-positive --duration before any hardware is touched.
+    """Rejects a non-positive or non-finite --duration before any hardware
+    is touched.
 
     Fix round 1, Finding 1: capture(..., duration<=0, ...) returns almost
     immediately after settle/drain with an empty log file and
@@ -89,9 +92,20 @@ def _validate_duration(duration):
     line and exit 0 for what is actually nonsense input. Returns an error
     string (None if `duration` is fine) so callers can report it exactly
     like the existing --cat validation: print to stderr and exit 2.
+
+    Finding F3 (final review): `duration <= 0` alone is False for both
+    `inf` and `nan` (neither compares as <= 0), so `--duration inf` slipped
+    through this check entirely. deadline = time.time() + inf is then
+    never reached, _pump's thread never returns, and capture()'s
+    t.join() -- which has no timeout of its own -- blocks forever: this
+    tool's headline guarantee is that it never hangs, and this was a hole
+    straight through it. math.isfinite() rejects both inf and nan in one
+    check, on top of the existing <= 0 rejection.
     """
     if duration <= 0:
         return ("Invalid --duration %r: must be greater than 0." % (duration,))
+    if not math.isfinite(duration):
+        return ("Invalid --duration %r: must be finite." % (duration,))
     return None
 
 
@@ -132,13 +146,39 @@ def cmd_doctor(args):
     if shutil.which("docker-compose") is None:
         print("FAIL  docker-compose not found on PATH")
         ok = False
-    elif subprocess.run(["docker", "ps"], capture_output=True).returncode != 0:
-        print("FAIL  Docker daemon is not running")
-        ok = False
     else:
-        print("ok    Docker is available")
+        # Finding F7 (final review): `docker` can be absent even when
+        # `docker-compose` is on PATH (e.g. Compose v2 packaged without
+        # the classic `docker` CLI binary). Unguarded, that raises
+        # FileNotFoundError here -- doctor's whole contract is an exit
+        # code, never a traceback, so this must be reported like any
+        # other precondition failure, not crash past it.
+        try:
+            docker_running = subprocess.run(
+                ["docker", "ps"], capture_output=True).returncode == 0
+        except FileNotFoundError:
+            print("FAIL  docker-compose is on PATH but the `docker` CLI "
+                  "binary is not; cannot confirm the daemon is running")
+            ok = False
+        else:
+            if docker_running:
+                print("ok    Docker is available")
+            else:
+                print("FAIL  Docker daemon is not running")
+                ok = False
 
-    stale = subprocess.run(["screen", "-ls"], capture_output=True, text=True).stdout
+    # Finding F7: same FileNotFoundError concern as `docker` above -- a
+    # stripped-down image without `screen` installed must not crash this
+    # check. Unlike the docker case, this only narrows a diagnostic (it
+    # cannot itself confirm the loop is broken), so it does not affect ok.
+    try:
+        stale = subprocess.run(
+            ["screen", "-ls"], capture_output=True, text=True).stdout
+    except FileNotFoundError:
+        stale = ""
+        print("WARN  `screen` not found on PATH; cannot check for a stale "
+              "session holding a board's tty")
+
     if "usbmodem" in stale:
         print("WARN  a screen session appears to hold a board's tty:")
         print(stale.strip())
@@ -154,8 +194,10 @@ def cmd_doctor(args):
     try:
         if not boards:
             print("FAIL  no boards answered whoami")
-            print("      Is the running firmware a DH_DEBUG build? The control")
-            print("      channel is compiled out of release builds.")
+            print("      Most likely they're still enumerating -- wait a")
+            print("      moment and retry. If it persists, check that the")
+            print("      firmware is a DH_DEBUG build: the control channel")
+            print("      is compiled out of release builds.")
             return 1
 
         for role in sorted(boards):
@@ -218,14 +260,24 @@ def cmd_boards(args):
 
 
 def cmd_flash(args):
-    if args.skip_build:
-        build_id = buildmod.git_build_id()
-    else:
-        try:
+    # Finding F4 (final review): --skip-build used to call git_build_id()
+    # fresh, which describes the CURRENT working tree, not necessarily the
+    # tree that produced the already-built image on disk. Edit one file
+    # after building and this diverges -- the board correctly comes back
+    # reporting the OLD (matching) id, and flash_board() raises a false
+    # "the flash did not take effect" against a flash that actually
+    # worked, aborting before the second board. read_build_id() reads back
+    # the id build() itself recorded next to the artifact, so this always
+    # describes the image that was actually built, regardless of what the
+    # tree looks like now.
+    try:
+        if args.skip_build:
+            build_id = buildmod.read_build_id()
+        else:
             build_id = buildmod.build(debug=True)
-        except buildmod.BuildError as exc:
-            print("BUILD FAILED: %s" % exc, file=sys.stderr)
-            return 1
+    except buildmod.BuildError as exc:
+        print("BUILD FAILED: %s" % exc, file=sys.stderr)
+        return 1
 
     try:
         boards = require(_roles(args.board))
@@ -332,9 +384,22 @@ def cmd_session(args):
     try:
         out = logcap.session_dir(args.name)
 
+        # Finding F9 (final review): re-deriving the build id from git here
+        # (as this used to) can silently disagree with what cmd_flash just
+        # flashed, if the tree changed in the gap between the two calls --
+        # read_build_id() reads back the id build() itself recorded for
+        # THIS flash, so session.json always describes the firmware that
+        # is actually running, not whatever the tree happens to look like
+        # now.
+        try:
+            flashed_build_id = buildmod.read_build_id()
+        except buildmod.BuildError as exc:
+            print("BUILD FAILED: %s" % exc, file=sys.stderr)
+            return 1
+
         meta = {
             "name": args.name,
-            "git_sha": buildmod.git_build_id(),
+            "git_sha": flashed_build_id,
             "categories": categories,
             "duration": args.duration,
             "boards": {r: {"serial": b.serial, "build_id": b.build_id}

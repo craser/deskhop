@@ -161,6 +161,21 @@ static void cmd_log(device_t *state, int argc, char **argv) {
     ctrl_reply("<ok log %s %s>", argv[1], on ? "on" : "off");
 }
 
+/* Cross-core read of host-stack state: this runs on core0 (control_task,
+   see main.c's tasks_core0[]), while core1 is inside tuh_task() (see
+   usb_host_task() in tasks.c) writing these same structures --
+   tuh_hid_mount_cb populates an iface slot and tuh_hid_umount_cb memsets
+   it, both invoked from tuh_task() on core1. There is no lock between the
+   two cores here, and that is deliberate, not an oversight: every access
+   below is read-only and bounds-checked (the addr/inst loop stays inside
+   MAX_DEVICES/MAX_INTERFACES), so this cannot corrupt state or crash --
+   the worst case is printing a stale or torn line (e.g. vid/pid read a
+   moment before or after iface->mounted flips, or a half-written line
+   from a umount's memset landing mid-read) for a device that is mid
+   enumeration or mid-disconnect. That is an acceptable, understood cost
+   for the one command whose entire job is a live snapshot of what's
+   attached; it is not worth a lock (which core1's USB host timing budget
+   cannot readily afford) to close. */
 static void cmd_devices(device_t *state, int argc, char **argv) {
     ctrl_reply("<begin devices>");
     for (int addr = 0; addr < MAX_DEVICES; addr++) {
@@ -216,6 +231,14 @@ static bool is_numeric(const char *s) {
     return true;
 }
 
+/* Same cross-core caveat as cmd_devices() above: `iface` below is
+   host-stack state written by core1's tuh_task() (tuh_hid_mount_cb /
+   tuh_hid_umount_cb), read here from core0's control_task with no lock
+   between the two. Tolerated for the same reason -- read-only,
+   bounds-checked (addr/inst are range-validated just above), so the only
+   possible cost is a stale or torn read of one interface's descriptor
+   info while that device is mid-enumeration, never memory corruption or
+   a crash. */
 static void cmd_parsed(device_t *state, int argc, char **argv) {
     if (argc != 3) {
         ctrl_reply("<err usage: parsed addr instance>");

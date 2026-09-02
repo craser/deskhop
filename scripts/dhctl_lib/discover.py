@@ -2,7 +2,7 @@
 
 import subprocess
 
-from .board import Board
+from .board import Board, BoardBusyError
 from .platform_mac import find_boards
 
 
@@ -17,6 +17,11 @@ def discover(timeout=2.0):
     so that a cable moved to a different port cannot cause dhctl to flash the
     wrong board.
 
+    `timeout` bounds how long each board is given to answer `whoami` during
+    identification (plumbed through to Board.identify()/Board.command()) --
+    it is not a bound on discovery as a whole, which also includes the
+    (fast, local) ioreg enumeration.
+
     Fd ownership: every Board returned in the result dict is left OPEN. The
     caller owns it and is responsible for calling close() when done. Boards
     that fail to open or fail to identify are always closed here before
@@ -28,6 +33,15 @@ def discover(timeout=2.0):
         board = Board(entry["tty"], entry["serial"])
         try:
             board.open()
+        except BoardBusyError as exc:
+            # Unlike the ordinary hotplug race below, this board IS there
+            # and IS a DeskHop -- it's just already open elsewhere. That's
+            # worth its own clear error rather than being silently folded
+            # into "board not found".
+            board.close()
+            for other in found.values():
+                other.close()
+            raise DiscoveryError(str(exc))
         except (OSError, subprocess.CalledProcessError):
             # A board can vanish between find_boards()'s ioreg enumeration
             # and the stty call that open() makes -- an ordinary hotplug
@@ -38,7 +52,7 @@ def discover(timeout=2.0):
             board.close()
             continue
 
-        if board.identify():
+        if board.identify(timeout=timeout):
             if board.role in found:
                 msg = (
                     "Two boards both report role %s: %s and %s. "
@@ -63,7 +77,9 @@ def require(roles, timeout=2.0):
     if missing:
         msg = (
             "Board(s) %s did not respond. Found: %s. "
-            "Is the firmware a DH_DEBUG build? The control channel is "
+            "Most likely the board is still enumerating -- wait a moment "
+            "and retry. If it persists, check that the running firmware "
+            "is a DH_DEBUG build: the control channel this depends on is "
             "compiled out of release builds."
             % (", ".join(missing), sorted(boards) or "none"))
         for board in boards.values():
