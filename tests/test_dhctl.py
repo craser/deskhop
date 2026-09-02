@@ -1,3 +1,4 @@
+import argparse
 import os
 import subprocess
 import sys
@@ -1507,6 +1508,320 @@ class TestCaptureResultIsComplete(unittest.TestCase):
         # The fix: is_complete() tells them apart correctly.
         self.assertTrue(clean.is_complete())
         self.assertFalse(dead.is_complete())
+
+
+from dhctl_lib.commands import build_parser
+
+
+class TestArgParsing(unittest.TestCase):
+    def test_flash_defaults_to_both_boards(self):
+        args = build_parser().parse_args(["flash"])
+        self.assertEqual(args.board, "both")
+
+    def test_flash_accepts_single_board(self):
+        args = build_parser().parse_args(["flash", "--board", "A"])
+        self.assertEqual(args.board, "A")
+
+    def test_cmd_requires_board_and_command(self):
+        args = build_parser().parse_args(["cmd", "A", "whoami"])
+        self.assertEqual(args.board, "A")
+        self.assertEqual(args.command, "whoami")
+
+    def test_log_has_duration_default(self):
+        args = build_parser().parse_args(["log"])
+        self.assertGreater(args.duration, 0)
+
+
+import contextlib
+import io
+
+import dhctl_lib.commands as commands_mod
+
+
+class _FakeCommandsBoard:
+    """Stand-in Board for exercising commands.py's subcommand wiring
+    without hardware. Every attribute a command function might read
+    (tty/serial/role/version/build_id) is present; `close()` records
+    itself so tests can assert every board handed back by discover()/
+    require() actually gets closed -- on the success path AND on every
+    error / early-return path, per Amendment 4."""
+
+    def __init__(self, role, build_id="build123", reply=None):
+        self.role = role
+        self.tty = "/dev/cu.fake%s" % role
+        self.serial = "SER-%s" % role
+        self.version = "1.0"
+        self.build_id = build_id
+        self.closed = False
+        self._reply = reply
+        self.commands_sent = []
+
+    def close(self):
+        self.closed = True
+
+    def command(self, cmd, timeout=2.0):
+        self.commands_sent.append(cmd)
+        return self._reply
+
+
+class TestBoardsClosedOnEveryPath(unittest.TestCase):
+    """Amendment 4: discover()/require() hand back OPEN boards and the
+    CLI owns closing them -- on every path, including error paths and
+    early returns. These tests never touch hardware: discover/require are
+    replaced with fakes so only commands.py's own close-discipline is
+    under test."""
+
+    def test_cmd_boards_closes_boards_on_success(self):
+        a = _FakeCommandsBoard("A")
+        b = _FakeCommandsBoard("B")
+        with mock.patch.object(commands_mod, "discover",
+                                return_value={"A": a, "B": b}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = commands_mod.cmd_boards(argparse.Namespace())
+        self.assertEqual(rc, 0)
+        self.assertTrue(a.closed)
+        self.assertTrue(b.closed)
+
+    def test_cmd_doctor_closes_boards_on_build_mismatch_warning_path(self):
+        """This is the exact live scenario on the bench right now: two
+        boards on different builds. doctor must warn (not crash) AND must
+        still close both boards."""
+        a = _FakeCommandsBoard("A", build_id="a666b94")
+        b = _FakeCommandsBoard("B", build_id="8e62fec-dirty")
+        with mock.patch.object(commands_mod.shutil, "which",
+                                return_value="/usr/bin/docker-compose"), \
+             mock.patch.object(commands_mod.subprocess, "run",
+                                return_value=mock.Mock(returncode=0, stdout="")), \
+             mock.patch.object(commands_mod, "discover",
+                                return_value={"A": a, "B": b}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = commands_mod.cmd_doctor(argparse.Namespace())
+        self.assertEqual(rc, 1)  # WARN => not ok
+        self.assertIn("different builds", out.getvalue())
+        self.assertTrue(a.closed)
+        self.assertTrue(b.closed)
+
+    def test_cmd_cmd_closes_board_when_reply_times_out(self):
+        board = _FakeCommandsBoard("A", reply=None)
+        with mock.patch.object(commands_mod, "require",
+                                return_value={"A": board}):
+            with contextlib.redirect_stdout(io.StringIO()), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                rc = commands_mod.cmd_cmd(
+                    argparse.Namespace(board="A", command="whoami"))
+        self.assertEqual(rc, 1)
+        self.assertTrue(board.closed)
+
+    def test_cmd_cmd_closes_board_when_reply_is_error(self):
+        board = _FakeCommandsBoard("A", reply=Reply(ok=False, error="bad command"))
+        with mock.patch.object(commands_mod, "require",
+                                return_value={"A": board}):
+            with contextlib.redirect_stdout(io.StringIO()), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                rc = commands_mod.cmd_cmd(
+                    argparse.Namespace(board="A", command="bogus"))
+        self.assertEqual(rc, 1)
+        self.assertTrue(board.closed)
+
+    def test_cmd_flash_closes_boards_when_second_board_fails_to_flash(self):
+        a = _FakeCommandsBoard("A")
+        b = _FakeCommandsBoard("B")
+
+        def fake_flash_board(board, build_id):
+            if board.role == "B":
+                raise commands_mod.flashmod.FlashError("board B wedged")
+
+        with mock.patch.object(commands_mod.buildmod, "build",
+                                return_value="newbuild"), \
+             mock.patch.object(commands_mod, "require",
+                                return_value={"A": a, "B": b}), \
+             mock.patch.object(commands_mod.flashmod, "flash_board",
+                                side_effect=fake_flash_board):
+            with contextlib.redirect_stdout(io.StringIO()), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                rc = commands_mod.cmd_flash(
+                    argparse.Namespace(board="both", skip_build=False))
+        self.assertEqual(rc, 1)
+        self.assertTrue(a.closed)
+        self.assertTrue(b.closed)
+
+    def test_cmd_log_closes_boards_after_capture(self):
+        a = _FakeCommandsBoard("A")
+        result = CaptureResult(path="/tmp/board-a.log", lost=0, error=None)
+        with mock.patch.object(commands_mod, "require",
+                                return_value={"A": a}), \
+             mock.patch.object(commands_mod.logcap, "session_dir",
+                                return_value="/tmp/fake-session"), \
+             mock.patch.object(commands_mod.logcap, "capture",
+                                return_value={"A": result}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = commands_mod.cmd_log(argparse.Namespace(
+                    board="A", cat="", duration=1.0, name="t", echo=False))
+        self.assertEqual(rc, 0)
+        self.assertTrue(a.closed)
+
+    def test_cmd_selftest_closes_boards_after_failures(self):
+        a = _FakeCommandsBoard("A", reply=None)  # every command times out
+        b = _FakeCommandsBoard("B", reply=None)
+        with mock.patch.object(commands_mod, "require",
+                                return_value={"A": a, "B": b}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = commands_mod.cmd_selftest(argparse.Namespace())
+        self.assertEqual(rc, 1)
+        self.assertTrue(a.closed)
+        self.assertTrue(b.closed)
+
+
+class TestCaptureResultSurfacedByCLI(unittest.TestCase):
+    """Amendment 1: capture() returns {role: CaptureResult}, not {role:
+    path}, and a result that is not is_complete() (lost bytes, or a dead
+    stream) must be surfaced as a clear warning, never printed as if it
+    were an ordinary path. `.lost` alone must never be the check used --
+    only is_complete()."""
+
+    def test_cmd_log_prints_path_for_a_complete_capture(self):
+        a = _FakeCommandsBoard("A")
+        result = CaptureResult(path="/tmp/board-a.log", lost=0, error=None)
+        with mock.patch.object(commands_mod, "require",
+                                return_value={"A": a}), \
+             mock.patch.object(commands_mod.logcap, "session_dir",
+                                return_value="/tmp/fake-session"), \
+             mock.patch.object(commands_mod.logcap, "capture",
+                                return_value={"A": result}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = commands_mod.cmd_log(argparse.Namespace(
+                    board="A", cat="", duration=1.0, name="t", echo=False))
+        self.assertEqual(rc, 0)
+        self.assertIn("/tmp/board-a.log", out.getvalue())
+        self.assertNotIn("WARNING", out.getvalue())
+
+    def test_cmd_log_warns_and_fails_when_capture_lost_bytes(self):
+        a = _FakeCommandsBoard("A")
+        result = CaptureResult(path="/tmp/board-a.log", lost=42, error=None)
+        with mock.patch.object(commands_mod, "require",
+                                return_value={"A": a}), \
+             mock.patch.object(commands_mod.logcap, "session_dir",
+                                return_value="/tmp/fake-session"), \
+             mock.patch.object(commands_mod.logcap, "capture",
+                                return_value={"A": result}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = commands_mod.cmd_log(argparse.Namespace(
+                    board="A", cat="", duration=1.0, name="t", echo=False))
+        self.assertEqual(rc, 1)
+        self.assertIn("WARNING", out.getvalue())
+        self.assertIn("/tmp/board-a.log", out.getvalue())
+
+    def test_cmd_log_warns_and_fails_when_stream_died(self):
+        """lost=None (a dead stream) must not be mistaken for a clean
+        capture the way `if result.lost:` would (None is falsy, same as
+        0) -- the CLI must go through is_complete()."""
+        a = _FakeCommandsBoard("A")
+        result = CaptureResult(path="/tmp/board-a.log", lost=None,
+                                error=OSError("board vanished"))
+        with mock.patch.object(commands_mod, "require",
+                                return_value={"A": a}), \
+             mock.patch.object(commands_mod.logcap, "session_dir",
+                                return_value="/tmp/fake-session"), \
+             mock.patch.object(commands_mod.logcap, "capture",
+                                return_value={"A": result}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = commands_mod.cmd_log(argparse.Namespace(
+                    board="A", cat="", duration=1.0, name="t", echo=False))
+        self.assertEqual(rc, 1)
+        self.assertIn("WARNING", out.getvalue())
+
+    def test_cmd_log_passes_echo_kwarg_not_follow(self):
+        """Amendment 2: the capture() kwarg is `echo`, not `follow`."""
+        a = _FakeCommandsBoard("A")
+        result = CaptureResult(path="/tmp/board-a.log", lost=0, error=None)
+        captured_kwargs = {}
+
+        def fake_capture(*args, **kwargs):
+            captured_kwargs.update(kwargs)
+            return {"A": result}
+
+        with mock.patch.object(commands_mod, "require",
+                                return_value={"A": a}), \
+             mock.patch.object(commands_mod.logcap, "session_dir",
+                                return_value="/tmp/fake-session"), \
+             mock.patch.object(commands_mod.logcap, "capture",
+                                side_effect=fake_capture):
+            with contextlib.redirect_stdout(io.StringIO()):
+                commands_mod.cmd_log(argparse.Namespace(
+                    board="A", cat="", duration=1.0, name="t", echo=True))
+        self.assertIn("echo", captured_kwargs)
+        self.assertTrue(captured_kwargs["echo"])
+        self.assertNotIn("follow", captured_kwargs)
+
+
+class TestSessionReadyOrdering(unittest.TestCase):
+    """Amendment 3: capture() does category setup and stale-buffer drain
+    internally, then calls on_ready, then starts recording. cmd_session
+    must never print "READY" before calling capture() -- it must hand the
+    READY print IN as on_ready, so a person is never invited to touch
+    hardware while log categories are still off."""
+
+    def test_ready_message_is_wired_as_on_ready_not_printed_early(self):
+        boards = {"A": _FakeCommandsBoard("A"), "B": _FakeCommandsBoard("B")}
+        results = {
+            "A": CaptureResult(path="/tmp/board-a.log", lost=0, error=None),
+            "B": CaptureResult(path="/tmp/board-b.log", lost=0, error=None),
+        }
+        captured = {}
+
+        def fake_capture(boards_arg, out_dir, categories, duration, **kwargs):
+            captured["on_ready"] = kwargs.get("on_ready")
+            return results
+
+        with mock.patch.object(commands_mod, "cmd_flash", return_value=0), \
+             mock.patch.object(commands_mod, "require", return_value=boards), \
+             mock.patch.object(commands_mod.logcap, "session_dir",
+                                return_value="/tmp/fake-session"), \
+             mock.patch.object(commands_mod.buildmod, "git_build_id",
+                                return_value="deadbeef"), \
+             mock.patch.object(commands_mod.logcap, "capture",
+                                side_effect=fake_capture), \
+             mock.patch("builtins.open", mock.mock_open()):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = commands_mod.cmd_session(argparse.Namespace(
+                    name="t", cat="usb,state", duration=5.0))
+                printed_before_on_ready_fires = out.getvalue()
+
+                # capture() was actually called and handed a real on_ready
+                # callable.
+                on_ready = captured.get("on_ready")
+                self.assertIsNotNone(on_ready)
+                self.assertTrue(callable(on_ready))
+                # Nothing printed by cmd_session itself up to this point
+                # (on_ready was never invoked by the fake capture()) mentions
+                # READY -- proving the print lives inside on_ready, not ahead
+                # of the capture() call.
+                self.assertNotIn("READY", printed_before_on_ready_fires)
+
+                # Invoking the callback that was actually wired in does
+                # produce the readiness message -- proving it's the real
+                # one, not a no-op.
+                on_ready()
+                self.assertIn("READY", out.getvalue())
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(boards["A"].closed)
+        self.assertTrue(boards["B"].closed)
+
+
+class TestUf2PathIsDebugBuildDir(unittest.TestCase):
+    """Amendment 5: UF2_PATH must point into build_debug/, never a bare
+    build/ -- that directory belongs to the production (DH_DEBUG=OFF)
+    build and dhctl must never touch it."""
+
+    def test_uf2_path_uses_build_debug_directory(self):
+        self.assertIn(os.sep + "build_debug" + os.sep, commands_mod.buildmod.UF2_PATH)
+        self.assertNotIn(os.sep + "build" + os.sep, commands_mod.buildmod.UF2_PATH)
 
 
 if __name__ == "__main__":

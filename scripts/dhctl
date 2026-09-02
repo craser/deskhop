@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""DeskHop development loop driver.
+
+See README.md's "Development Workflow (Debug Mode)" section for the full
+workflow this assembles. dhctl is never interactive: every subcommand exits
+with a status code and leaves a file behind rather than blocking on a human
+(no subcommand invokes `screen`), so the loop can be driven by a script or
+an agent as easily as by a person at a terminal.
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from dhctl_lib.commands import main
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
