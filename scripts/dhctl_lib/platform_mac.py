@@ -20,6 +20,8 @@ DESKHOP_IDS = {
 _DEVICE_LINE = re.compile(r"^(.*?)\+-o (.+?)@[0-9a-fA-F]+\s+<class IOUSBHostDevice")
 _SERIAL = re.compile(r'"USB Serial Number" = "([^"]+)"')
 _CALLOUT = re.compile(r'"IOCalloutDevice" = "([^"]+)"')
+_VENDOR_ID = re.compile(r'"idVendor" = (\d+)')
+_PRODUCT_ID = re.compile(r'"idProduct" = (\d+)')
 
 
 def parse_ioreg(text):
@@ -31,6 +33,7 @@ def parse_ioreg(text):
     """
     boards = []
     current = None
+    valid_ids = set(DESKHOP_IDS.values())
 
     for line in text.splitlines():
         m = _DEVICE_LINE.match(line)
@@ -39,8 +42,13 @@ def parse_ioreg(text):
             if current is not None and current.get("tty"):
                 boards.append(current)
             # A non-DeskHop device node ends the current subtree, so its own
-            # IOCalloutDevice is never mistaken for a DeskHop's.
-            current = {"serial": None, "tty": None} if name.startswith("DeskHop") else None
+            # IOCalloutDevice is never mistaken for a DeskHop's. A device qualifies
+            # only if its product name starts with "DeskHop" AND its (idVendor,
+            # idProduct) pair is in DESKHOP_IDS.
+            if name.startswith("DeskHop"):
+                current = {"serial": None, "tty": None, "vid": None, "pid": None}
+            else:
+                current = None
             continue
 
         if current is None:
@@ -51,6 +59,16 @@ def parse_ioreg(text):
             current["serial"] = m.group(1)
             continue
 
+        m = _VENDOR_ID.search(line)
+        if m and current["vid"] is None:
+            current["vid"] = int(m.group(1))
+            continue
+
+        m = _PRODUCT_ID.search(line)
+        if m and current["pid"] is None:
+            current["pid"] = int(m.group(1))
+            continue
+
         m = _CALLOUT.search(line)
         if m and current["tty"] is None:
             current["tty"] = m.group(1)
@@ -58,7 +76,11 @@ def parse_ioreg(text):
     if current is not None and current.get("tty"):
         boards.append(current)
 
-    return [b for b in boards if b["serial"] and b["tty"]]
+    return [
+        {"serial": b["serial"], "tty": b["tty"]}
+        for b in boards
+        if b["serial"] and b["tty"] and (b["vid"], b["pid"]) in valid_ids
+    ]
 
 
 def find_boards():

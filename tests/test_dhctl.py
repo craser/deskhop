@@ -193,6 +193,61 @@ class TestParseIoreg(unittest.TestCase):
         )
         self.assertEqual(parse_ioreg(text), [])
 
+    def test_trailing_board_is_captured(self):
+        """A DeskHop node as the last device in output must be captured by post-loop flush."""
+        # This fixture ends with a DeskHop device, testing the post-loop flush that
+        # captures trailing devices. Deletion of that flush would cause this test to fail.
+        text = (
+            '  | +-o USB2 Hub@02100000  <class IOUSBHostDevice, id 0x1, '
+            'registered, matched, active, busy 0, retain 40>\n'
+            '  | |   "USB Serial Number" = "HUB001"\n'
+            '  | |   "IOCalloutDevice" = "/dev/cu.NOT-BOARD"\n'
+            '  | +-o DeskHop Switch@03100000  <class IOUSBHostDevice, id 0x1, '
+            'registered, matched, active, busy 0, retain 40>\n'
+            '  | |   "USB Serial Number" = "TRAILING123"\n'
+            '  | |   "idVendor" = 11914\n'
+            '  | |   "idProduct" = 4220\n'
+            '  | |   +-o IOSerialBSDClient  <class IOSerialBSDClient, id 0x1, '
+            'registered, matched, active, busy 0, retain 6>\n'
+            '  | |   |   "IOCalloutDevice" = "/dev/cu.usbmodem9999"\n'
+        )
+        boards = parse_ioreg(text)
+        self.assertEqual(len(boards), 1)
+        self.assertEqual(boards[0]["serial"], "TRAILING123")
+        self.assertEqual(boards[0]["tty"], "/dev/cu.usbmodem9999")
+
+    def test_rejects_mismatched_vid_pid(self):
+        """A device with DeskHop in the name but wrong VID/PID is rejected."""
+        text = (
+            '  | +-o DeskHop Switch@01100000  <class IOUSBHostDevice, id 0x1, '
+            'registered, matched, active, busy 0, retain 40>\n'
+            '  | |   "USB Serial Number" = "FAKE001"\n'
+            '  | |   "idVendor" = 9999\n'
+            '  | |   "idProduct" = 9999\n'
+            '  | |   +-o IOSerialBSDClient  <class IOSerialBSDClient, id 0x1, '
+            'registered, matched, active, busy 0, retain 6>\n'
+            '  | |   |   "IOCalloutDevice" = "/dev/cu.usbmodem5555"\n'
+        )
+        boards = parse_ioreg(text)
+        self.assertEqual(boards, [])
+
+    def test_accepts_config_mode_vid_pid(self):
+        """A device with DeskHop name and config mode VID/PID is accepted."""
+        text = (
+            '  | +-o DeskHop Switch@01100000  <class IOUSBHostDevice, id 0x1, '
+            'registered, matched, active, busy 0, retain 40>\n'
+            '  | |   "USB Serial Number" = "CONFIG123"\n'
+            '  | |   "idVendor" = 4617\n'
+            '  | |   "idProduct" = 49152\n'
+            '  | |   +-o IOSerialBSDClient  <class IOSerialBSDClient, id 0x1, '
+            'registered, matched, active, busy 0, retain 6>\n'
+            '  | |   |   "IOCalloutDevice" = "/dev/cu.usbmodem6666"\n'
+        )
+        boards = parse_ioreg(text)
+        self.assertEqual(len(boards), 1)
+        self.assertEqual(boards[0]["serial"], "CONFIG123")
+        self.assertEqual(boards[0]["tty"], "/dev/cu.usbmodem6666")
+
 
 if __name__ == "__main__":
     unittest.main()
