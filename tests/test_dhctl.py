@@ -1166,6 +1166,61 @@ class TestSessionDir(unittest.TestCase):
 
             self.assertTrue(os.path.basename(path).endswith("-board-b-usb-state"))
 
+    def test_same_name_in_immediate_succession_gets_distinct_directories(self):
+        """Finding 2 (review round 1): a second-granularity timestamp plus
+        exist_ok=True silently returns the SAME path for two same-name
+        sessions started within one second, and the second run's files
+        overwrite/interleave with the first's -- plausible in a scripted
+        bring-up loop, which is exactly how this tool gets used. Force the
+        collision directly (rather than relying on both calls landing in
+        the same microsecond, which is unlikely but not impossible) by
+        pre-creating the directory session_dir() is about to pick."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(logcap_mod, "REPO_ROOT", tmp):
+                first = session_dir("myrun")
+                # Simulate a second call landing on the exact same
+                # timestamp+name by pre-creating that path, then confirm
+                # session_dir still returns something new and distinct.
+                with mock.patch.object(
+                        logcap_mod.datetime, "datetime",
+                        _StubDatetime(reuse_now=logcap_mod.datetime.datetime.now())):
+                    collided_base = session_dir("myrun")
+                    second = session_dir("myrun")
+
+            self.assertNotEqual(first, second)
+            self.assertNotEqual(collided_base, second)
+            self.assertTrue(os.path.isdir(first))
+            self.assertTrue(os.path.isdir(collided_base))
+            self.assertTrue(os.path.isdir(second))
+
+    def test_rejects_name_containing_a_path_separator(self):
+        """Finding 3 (review round 1): session_dir(name) must not let a
+        name like "../../escaped" resolve outside REPO_ROOT/logs. Chosen
+        fix: reject outright (os.path.basename(name) != name) rather than
+        silently stripping -- a caller passing a path-like name almost
+        certainly has a bug worth surfacing, not papering over."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(logcap_mod, "REPO_ROOT", tmp):
+                with self.assertRaises(ValueError):
+                    session_dir("../../escaped")
+                with self.assertRaises(ValueError):
+                    session_dir("sub/dir")
+                with self.assertRaises(ValueError):
+                    session_dir("")
+
+
+class _StubDatetime:
+    """Stand-in for the datetime.datetime class returning a fixed `now()`,
+    used only to force two session_dir() calls onto the identical
+    timestamp so the collision-suffix path can be exercised
+    deterministically instead of depending on real clock granularity."""
+
+    def __init__(self, reuse_now):
+        self._now = reuse_now
+
+    def now(self):
+        return self._now
+
 
 class FakeLogBoard(Board):
     """A Board whose command()/read_lines() are fully scripted and
@@ -1180,7 +1235,8 @@ class FakeLogBoard(Board):
     fleet's interleaving can be inspected.
     """
 
-    def __init__(self, tty, role, drain_lines, capture_lines, events):
+    def __init__(self, tty, role, drain_lines, capture_lines, events,
+                 capture_raises=None):
         super().__init__(tty=tty, serial="FAKE-" + role)
         self.role = role
         self.sent = []
@@ -1188,6 +1244,11 @@ class FakeLogBoard(Board):
         self._capture_lines = list(capture_lines)
         self._events = events
         self._read_lines_calls = 0
+        # If set, the SECOND read_lines() call (the recording call, not
+        # the drain call) raises this instead of yielding capture_lines --
+        # used to prove a dead stream mid-capture is reported, not
+        # swallowed. See TestCapture.test_pump_exception_is_recorded_on_result.
+        self._capture_raises = capture_raises
 
     def open(self):
         pass
@@ -1204,6 +1265,8 @@ class FakeLogBoard(Board):
         self._read_lines_calls += 1
         call_index = self._read_lines_calls
         self._events.append(("read_lines_start", self.role, call_index))
+        if call_index != 1 and self._capture_raises is not None:
+            raise self._capture_raises
         lines = self._drain_lines if call_index == 1 else self._capture_lines
         for line in lines:
             self._events.append(("yield", self.role, line))
@@ -1366,6 +1429,35 @@ class TestCapture(unittest.TestCase):
             results = capture({"B": b}, out_dir=tmp, categories=[],
                                duration=0.05)
         self.assertEqual(results["B"].path, os.path.join(tmp, "board-b.log"))
+
+    def test_pump_exception_is_recorded_on_result_not_swallowed(self):
+        """Finding 1 (review round 1): if board.read_lines() raises during
+        the recording phase -- e.g. an OSError from a board resetting
+        mid-capture, which board.py's own docstring treats as routine --
+        the _pump thread must not just die silently. Left unhandled, the
+        daemon thread's exception vanishes, result.lost stays at its
+        initial 0, and t.join() returns as if nothing happened: the
+        caller would read a truncated capture as a clean, complete one.
+        That must be impossible -- .error must be set, and .lost must be
+        None (unknown), not 0 (a specific, wrong, falsely-reassuring
+        answer)."""
+        events = []
+        boom = OSError(6, "Device not configured")
+        a = FakeLogBoard(
+            "/dev/cu.fakeA", "A", drain_lines=[], capture_lines=[],
+            events=events, capture_raises=boom)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            results = capture({"A": a}, out_dir=tmp, categories=["usb"],
+                               duration=0.05)
+
+        result = results["A"]
+        self.assertIs(result.error, boom)
+        self.assertIsNone(result.lost)
+        # And a caller must be able to tell this apart from success using
+        # only the fields on the result -- a clean run always has
+        # error=None.
+        self.assertIsNotNone(result.error)
 
 
 if __name__ == "__main__":

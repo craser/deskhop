@@ -62,12 +62,43 @@ def parse_categories(text):
     return cats
 
 
+def _sanitize_session_name(name):
+    """Rejects a session name that could escape logs/ or produce a
+    confusing path -- e.g. "../../escaped" or an embedded "/". `name` is
+    developer-supplied, not hostile input, but it's one check and there's
+    no reason to allow it silently."""
+    if not name or os.path.basename(name) != name:
+        raise ValueError(
+            "Invalid session name %r: must be a plain name with no path "
+            "separators (and not empty)." % (name,))
+    return name
+
+
 def session_dir(name):
-    """Creates and returns a fresh timestamped directory under logs/."""
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    path = os.path.join(REPO_ROOT, "logs", "%s-%s" % (stamp, name))
-    os.makedirs(path, exist_ok=True)
-    return path
+    """Creates and returns a fresh, uniquely-named directory under logs/.
+
+    Never silently reuses an existing directory. Two sessions started with
+    the same `name` in immediate succession -- plausible in a scripted
+    bring-up loop, which is exactly how this tool gets used -- get
+    genuinely distinct directories rather than sharing one, which would let
+    the second run's files silently overwrite or interleave with the
+    first's. The timestamp carries microsecond precision as the first line
+    of defence; a numeric suffix is added on top of that in the (still
+    possible) case two calls land in the same microsecond.
+    """
+    name = _sanitize_session_name(name)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    base = os.path.join(REPO_ROOT, "logs", "%s-%s" % (stamp, name))
+
+    path = base
+    suffix = 1
+    while True:
+        try:
+            os.makedirs(path)
+            return path
+        except FileExistsError:
+            suffix += 1
+            path = "%s-%d" % (base, suffix)
 
 
 def set_categories(board, categories):
@@ -116,33 +147,58 @@ def _drain(board, settle):
 
 
 class CaptureResult(object):
-    """One board's capture outcome: where it was written, and whether the
-    firmware's log ring overflowed while writing it.
+    """One board's capture outcome: where it was written, whether the
+    firmware's log ring overflowed while writing it, and whether the
+    capture itself failed partway through.
 
     `lost` is the total number of bytes reported dropped via `LOST:`
     markers. Any nonzero value means the capture is incomplete -- a
     descriptor dump or other output may have been truncated -- and callers
     should treat the capture as untrustworthy until it's redone.
+
+    `error` is None on a clean run. If the recording thread raised --
+    e.g. the board vanished mid-capture, or the log file couldn't be
+    written -- `error` holds that exception and `lost` is set to None
+    (unknown, not zero) rather than whatever partial count had
+    accumulated before the failure. A caller must be able to tell "0 bytes
+    lost, clean capture" apart from "stream died, no idea what was lost or
+    missed" -- a truncated capture that LOOKS clean is worse than one that
+    is visibly incomplete, because a stale mask (Lesson 1) at least leaves
+    evidence, and this must not silently do worse than that.
     """
 
-    def __init__(self, path, lost=0):
+    def __init__(self, path, lost=0, error=None):
         self.path = path
         self.lost = lost
+        self.error = error
 
     def __repr__(self):
-        return "CaptureResult(path=%r, lost=%d)" % (self.path, self.lost)
+        return "CaptureResult(path=%r, lost=%r, error=%r)" % (
+            self.path, self.lost, self.error)
 
 
 def _pump(board, path, duration, echo, result):
     lost = 0
-    with open(path, "w", buffering=1) as fh:
-        for line in board.read_lines(duration):
-            fh.write(line + "\n")
-            if echo:
-                print("[%s] %s" % (board.role, line))
-            m = _LOST_RE.search(line)
-            if m:
-                lost += int(m.group(1))
+    try:
+        with open(path, "w", buffering=1) as fh:
+            for line in board.read_lines(duration):
+                fh.write(line + "\n")
+                if echo:
+                    print("[%s] %s" % (board.role, line))
+                m = _LOST_RE.search(line)
+                if m:
+                    lost += int(m.group(1))
+    except Exception as exc:
+        # Whatever killed this thread must not vanish. Left uncaught, the
+        # daemon thread dies, t.join() returns as if nothing happened, and
+        # the caller gets a CaptureResult that still reads as a clean,
+        # complete capture -- exactly the misleading-result failure class
+        # the four lessons in this module exist to prevent, just with zero
+        # evidence left behind instead of some.
+        result.error = exc
+        result.lost = None
+        return
+
     result.lost = lost
 
 
