@@ -540,5 +540,248 @@ class TestBuildId(unittest.TestCase):
         self.assertEqual(format_build_id("abc1234", dirty=True), "abc1234-dirty")
 
 
+import dhctl_lib.flash as flash_mod
+from dhctl_lib.flash import wait_for, FlashError
+
+
+class TestWaitFor(unittest.TestCase):
+    def test_returns_true_when_predicate_becomes_true(self):
+        state = {"n": 0}
+
+        def pred():
+            state["n"] += 1
+            return state["n"] >= 3
+
+        self.assertTrue(wait_for(pred, timeout=2.0, interval=0.01))
+
+    def test_returns_false_on_timeout(self):
+        self.assertFalse(wait_for(lambda: False, timeout=0.05, interval=0.01))
+
+    def test_returns_immediately_if_already_true(self):
+        start = time.time()
+        self.assertTrue(wait_for(lambda: True, timeout=5.0, interval=1.0))
+        self.assertLess(time.time() - start, 0.5)
+
+
+class FakeFlashBoard:
+    """Minimal stand-in for Board, used to drive _enter_config_mode without
+    hardware. Deliberately does NOT subclass Board -- only the attributes
+    _enter_config_mode actually touches are provided."""
+
+    def __init__(self, command_reply):
+        self.tty = "/dev/cu.fake"
+        self.role = "A"
+        self._command_reply = command_reply
+        self.commands_sent = []
+
+    def command(self, cmd, timeout=2.0):
+        self.commands_sent.append(cmd)
+        return self._command_reply
+
+
+class TestEnterConfigMode(unittest.TestCase):
+    """Correction 2: the 1200-baud fallback no longer triggers anything on
+    its own. The hardened firmware requires baud == 1200 AND DTR
+    deasserted (the standard Arduino "1200 bps touch"), and DTR only drops
+    when the fd is actually closed. These tests are deliberately run
+    against a fake, not real hardware -- exercising this path for real
+    drops a board into the ROM bootloader, which the task brief asks to
+    reserve for the deliberate end-to-end run, not an incidental unit test."""
+
+    def test_config_command_answers_ok_short_circuits_fallback(self):
+        board = FakeFlashBoard(Reply(ok=True, lines=["ok"]))
+        calls = []
+        orig_set_line_settings = flash_mod.set_line_settings
+        flash_mod.set_line_settings = lambda tty, baud: calls.append((tty, baud))
+        try:
+            method = flash_mod._enter_config_mode(board)
+        finally:
+            flash_mod.set_line_settings = orig_set_line_settings
+
+        self.assertEqual(method, "config")
+        self.assertEqual(board.commands_sent, ["config"])
+        self.assertEqual(calls, [])  # fallback never touched
+
+    def test_no_reply_falls_back_to_1200_baud_then_open_then_close(self):
+        """The fallback must set 1200 baud, then OPEN the tty and CLOSE
+        it -- in that order -- because closing the fd is what deasserts
+        DTR and actually fires the bootloader trigger. Setting the baud
+        alone (the old behaviour) no longer does anything."""
+        board = FakeFlashBoard(None)  # board never answers 'config'
+        calls = []
+
+        orig_set_line_settings = flash_mod.set_line_settings
+        orig_open = flash_mod.os.open
+        orig_close = flash_mod.os.close
+
+        flash_mod.set_line_settings = (
+            lambda tty, baud: calls.append(("set_line_settings", tty, baud)))
+        flash_mod.os.open = (
+            lambda path, flags: calls.append(("open", path)) or 42)
+        flash_mod.os.close = lambda fd: calls.append(("close", fd))
+        try:
+            method = flash_mod._enter_config_mode(board)
+        finally:
+            flash_mod.set_line_settings = orig_set_line_settings
+            flash_mod.os.open = orig_open
+            flash_mod.os.close = orig_close
+
+        self.assertEqual(method, "bootsel")
+        self.assertEqual(
+            calls,
+            [
+                ("set_line_settings", "/dev/cu.fake", 1200),
+                ("open", "/dev/cu.fake"),
+                ("close", 42),
+            ],
+        )
+
+    def test_err_reply_also_falls_back(self):
+        """An <err> reply to 'config' must be treated the same as no reply
+        at all -- the board did not enter config mode either way."""
+        board = FakeFlashBoard(Reply(ok=False, error="busy"))
+        calls = []
+        orig_set_line_settings = flash_mod.set_line_settings
+        orig_open = flash_mod.os.open
+        orig_close = flash_mod.os.close
+        flash_mod.set_line_settings = lambda tty, baud: calls.append("set")
+        flash_mod.os.open = lambda path, flags: 1
+        flash_mod.os.close = lambda fd: calls.append("close")
+        try:
+            method = flash_mod._enter_config_mode(board)
+        finally:
+            flash_mod.set_line_settings = orig_set_line_settings
+            flash_mod.os.open = orig_open
+            flash_mod.os.close = orig_close
+
+        self.assertEqual(method, "bootsel")
+        self.assertEqual(calls, ["set", "close"])
+
+    def test_fallback_failure_raises_flash_error(self):
+        board = FakeFlashBoard(None)
+
+        def raise_it(tty, baud):
+            raise subprocess.CalledProcessError(1, ["stty"])
+
+        orig_set_line_settings = flash_mod.set_line_settings
+        flash_mod.set_line_settings = raise_it
+        try:
+            with self.assertRaises(FlashError):
+                flash_mod._enter_config_mode(board)
+        finally:
+            flash_mod.set_line_settings = orig_set_line_settings
+
+
+class FakeFlashFullBoard:
+    """Stand-in Board for driving flash_board() end-to-end without
+    hardware and without waiting out the real (multi-second) settle
+    times, which are patched out below."""
+
+    def __init__(self, build_id_after_flash):
+        self.tty = "/dev/cu.fakeA"
+        self.serial = "SERIALX"
+        self.role = "A"
+        self.build_id = None
+        self._build_id_after_flash = build_id_after_flash
+        self.closed = False
+        self.opened = False
+
+    def command(self, cmd, timeout=2.0):
+        if cmd == "config":
+            return Reply(ok=True)
+        return None
+
+    def close(self):
+        self.closed = True
+
+    def open(self):
+        self.opened = True
+
+    def identify(self):
+        self.build_id = self._build_id_after_flash
+        return self._build_id_after_flash is not None
+
+
+class TestFlashBoardVerification(unittest.TestCase):
+    """The build-id check at the end is mandatory: without it a silently
+    failed flash is indistinguishable from a firmware bug. These tests
+    drive flash_board() with fakes for every I/O boundary (serial
+    commands, volume presence, file copy, re-enumeration, and the sleeps
+    between them) so the verification logic is exercised without
+    hardware and without the test suite actually pausing for the real
+    3s/5s settle windows."""
+
+    def setUp(self):
+        self._orig_sleep = flash_mod.time.sleep
+        self._orig_isdir = flash_mod.os.path.isdir
+        self._orig_exists = flash_mod.os.path.exists
+        self._orig_copy = flash_mod.shutil.copy
+        self._orig_run = flash_mod.subprocess.run
+        self._orig_find_boards = flash_mod.find_boards
+
+        flash_mod.time.sleep = lambda s: None
+        flash_mod.os.path.exists = lambda p: True
+        flash_mod.shutil.copy = lambda src, dst: None
+        flash_mod.subprocess.run = lambda *a, **k: None
+
+        # Call 1: any_volume() -> DESKHOP mounted (True), short-circuits.
+        # Call 2: volume-selection re-check -> still mounted (True).
+        # Call 3+: post-copy unmount check -> unmounted (False).
+        self._isdir_calls = [0]
+
+        def fake_isdir(path):
+            self._isdir_calls[0] += 1
+            return self._isdir_calls[0] <= 2
+
+        flash_mod.os.path.isdir = fake_isdir
+
+    def tearDown(self):
+        flash_mod.time.sleep = self._orig_sleep
+        flash_mod.os.path.isdir = self._orig_isdir
+        flash_mod.os.path.exists = self._orig_exists
+        flash_mod.shutil.copy = self._orig_copy
+        flash_mod.subprocess.run = self._orig_run
+        flash_mod.find_boards = self._orig_find_boards
+
+    def test_matching_build_id_succeeds(self):
+        board = FakeFlashFullBoard(build_id_after_flash="cafef00d")
+        flash_mod.find_boards = lambda: [
+            {"serial": board.serial, "tty": board.tty}]
+
+        flash_mod.flash_board(board, build_id="cafef00d", uf2="/fake/deskhop.uf2")
+
+        self.assertTrue(board.closed)
+        self.assertTrue(board.opened)
+
+    def test_mismatched_build_id_raises_and_says_flash_did_not_take(self):
+        board = FakeFlashFullBoard(build_id_after_flash="stale-old-id")
+        flash_mod.find_boards = lambda: [
+            {"serial": board.serial, "tty": board.tty}]
+
+        with self.assertRaises(FlashError) as ctx:
+            flash_mod.flash_board(board, build_id="cafef00d", uf2="/fake/deskhop.uf2")
+
+        self.assertIn("did not take effect", str(ctx.exception))
+
+    def test_board_silent_after_reenumeration_raises(self):
+        board = FakeFlashFullBoard(build_id_after_flash=None)  # identify() -> False
+        flash_mod.find_boards = lambda: [
+            {"serial": board.serial, "tty": board.tty}]
+
+        with self.assertRaises(FlashError) as ctx:
+            flash_mod.flash_board(board, build_id="cafef00d", uf2="/fake/deskhop.uf2")
+
+        self.assertIn("whoami", str(ctx.exception))
+
+    def test_missing_uf2_raises_before_touching_the_board(self):
+        board = FakeFlashFullBoard(build_id_after_flash="cafef00d")
+        flash_mod.os.path.exists = lambda p: False
+
+        with self.assertRaises(FlashError):
+            flash_mod.flash_board(board, build_id="cafef00d", uf2="/nonexistent.uf2")
+
+        self.assertFalse(board.closed)  # never got as far as touching the board
+
+
 if __name__ == "__main__":
     unittest.main()
