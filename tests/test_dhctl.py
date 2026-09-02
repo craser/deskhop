@@ -343,6 +343,80 @@ class TestBoardCommand(unittest.TestCase):
         self.assertEqual(b.role, "B")
 
 
+class TestBoardOpenIdempotent(unittest.TestCase):
+    """Fix round 2, Finding 1(a): Board.open() must close any existing fd
+    before opening a new one. Without this, a caller that reopens a Board
+    without knowing whether it was already open (the exact situation a
+    flash_board() retry is in -- see its docstring) leaks the old
+    descriptor instead of replacing it. Uses the real Board, not
+    FakeBoard, since FakeBoard overrides open()/close() as no-ops and so
+    cannot exercise this at all."""
+
+    def test_open_closes_existing_fd_first(self):
+        b = Board(tty="/dev/cu.fake", serial="FAKE")
+        calls = []
+
+        import dhctl_lib.board as board_mod
+        orig_open = board_mod.os.open
+        orig_close = board_mod.os.close
+        orig_set_line_settings = board_mod.set_line_settings
+
+        fd_counter = [100]
+
+        def fake_open(path, flags):
+            fd_counter[0] += 1
+            calls.append(("open", fd_counter[0]))
+            return fd_counter[0]
+
+        def fake_close(fd):
+            calls.append(("close", fd))
+
+        board_mod.os.open = fake_open
+        board_mod.os.close = fake_close
+        board_mod.set_line_settings = lambda tty, baud: None
+        try:
+            b.open()
+            first_fd = b._fd
+            b.open()  # second open while "already open"
+            second_fd = b._fd
+        finally:
+            board_mod.os.open = orig_open
+            board_mod.os.close = orig_close
+            board_mod.set_line_settings = orig_set_line_settings
+
+        self.assertNotEqual(first_fd, second_fd)
+        # The first fd must have been closed before the second was opened,
+        # not leaked.
+        self.assertEqual(
+            calls,
+            [
+                ("open", first_fd),
+                ("close", first_fd),
+                ("open", second_fd),
+            ],
+        )
+
+    def test_open_on_never_opened_board_does_not_call_close(self):
+        """close() is a no-op when _fd is already None, but confirm open()
+        doesn't need a prior close() to have been called for a fresh
+        Board -- i.e. this doesn't regress the never-opened case."""
+        b = Board(tty="/dev/cu.fake", serial="FAKE")
+        self.assertIsNone(b._fd)
+
+        import dhctl_lib.board as board_mod
+        orig_open = board_mod.os.open
+        orig_set_line_settings = board_mod.set_line_settings
+        board_mod.os.open = lambda path, flags: 55
+        board_mod.set_line_settings = lambda tty, baud: None
+        try:
+            b.open()
+        finally:
+            board_mod.os.open = orig_open
+            board_mod.set_line_settings = orig_set_line_settings
+
+        self.assertEqual(b._fd, 55)
+
+
 class TestReadLines(unittest.TestCase):
     """Finding 6 (review round 1): read_lines() had no direct test; its
     behaviour was only inferred from _next_line's tests."""
@@ -540,8 +614,6 @@ class TestBuildId(unittest.TestCase):
         self.assertEqual(format_build_id("abc1234", dirty=True), "abc1234-dirty")
 
 
-import io
-import contextlib
 from unittest import mock
 
 import dhctl_lib.flash as flash_mod
@@ -716,31 +788,33 @@ class TestEnterConfigMode(unittest.TestCase):
 
 
 class TestChooseVolume(unittest.TestCase):
-    """Finding 1(c) (fix round 1): if both volumes appeared, DESKHOP is
-    preferred, but the ambiguity must be surfaced, not silently resolved.
-    Factored out of flash_board so this is directly testable."""
+    """Finding 1(c) (fix round 1) / Finding 2 (fix round 2): if both
+    volumes appeared, DESKHOP is preferred, but the ambiguity must be
+    returned as data (a (volume, both_appeared) tuple) rather than printed
+    -- this module has no output channel of its own; the CLI layer (a
+    later task) decides how to surface it. Factored out of flash_board so
+    this is directly testable without printing/stderr involved at all."""
 
-    def test_prefers_deskhop_when_both_present_and_notes_it(self):
-        buf = io.StringIO()
-        with contextlib.redirect_stderr(buf):
-            result = flash_mod._choose_volume(
-                {flash_mod.DESKHOP_VOLUME, flash_mod.BOOTLOADER_VOLUME}, role="A")
-        self.assertEqual(result, flash_mod.DESKHOP_VOLUME)
-        self.assertIn(flash_mod.BOOTLOADER_VOLUME, buf.getvalue())
-        self.assertIn(flash_mod.DESKHOP_VOLUME, buf.getvalue())
+    def test_prefers_deskhop_when_both_present_and_reports_ambiguity(self):
+        volume, both_appeared = flash_mod._choose_volume(
+            {flash_mod.DESKHOP_VOLUME, flash_mod.BOOTLOADER_VOLUME})
+        self.assertEqual(volume, flash_mod.DESKHOP_VOLUME)
+        self.assertTrue(both_appeared)
 
     def test_deskhop_alone(self):
-        self.assertEqual(
-            flash_mod._choose_volume({flash_mod.DESKHOP_VOLUME}, role="A"),
-            flash_mod.DESKHOP_VOLUME)
+        volume, both_appeared = flash_mod._choose_volume({flash_mod.DESKHOP_VOLUME})
+        self.assertEqual(volume, flash_mod.DESKHOP_VOLUME)
+        self.assertFalse(both_appeared)
 
     def test_bootloader_alone(self):
-        self.assertEqual(
-            flash_mod._choose_volume({flash_mod.BOOTLOADER_VOLUME}, role="A"),
-            flash_mod.BOOTLOADER_VOLUME)
+        volume, both_appeared = flash_mod._choose_volume({flash_mod.BOOTLOADER_VOLUME})
+        self.assertEqual(volume, flash_mod.BOOTLOADER_VOLUME)
+        self.assertFalse(both_appeared)
 
     def test_neither_returns_none(self):
-        self.assertIsNone(flash_mod._choose_volume(set(), role="A"))
+        volume, both_appeared = flash_mod._choose_volume(set())
+        self.assertIsNone(volume)
+        self.assertFalse(both_appeared)
 
 
 class TestCopyUf2(unittest.TestCase):

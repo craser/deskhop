@@ -25,6 +25,11 @@ class Board:
         self._buf = b""
 
     def open(self):
+        # Idempotent: close any existing fd first. Without this, calling
+        # open() on an already-open Board (e.g. a caller retrying after a
+        # FlashError without checking whether the board was left open or
+        # closed) leaks the old descriptor rather than replacing it.
+        self.close()
         set_line_settings(self.tty, 115200)
         # O_NONBLOCK so a board that never speaks cannot hang the tool.
         self._fd = os.open(self.tty, os.O_RDWR | os.O_NONBLOCK | os.O_NOCTTY)

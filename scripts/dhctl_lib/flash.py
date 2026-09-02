@@ -3,7 +3,6 @@
 import os
 import shutil
 import subprocess
-import sys
 import time
 
 from .build import UF2_PATH
@@ -49,7 +48,7 @@ def _mounted_volumes():
     return {v for v in (DESKHOP_VOLUME, BOOTLOADER_VOLUME) if os.path.isdir(v)}
 
 
-def _choose_volume(new_volumes, role):
+def _choose_volume(new_volumes):
     """Picks which of the volumes that newly appeared during this call to
     flash. Only ever called with volumes confirmed to have appeared during
     THIS flash_board() invocation (see the pre-trigger snapshot in
@@ -59,21 +58,20 @@ def _choose_volume(new_volumes, role):
     Both appearing at once is unusual (it would mean the board raced
     between config mode and the ROM bootloader) but not a reason to abort
     a flash that is otherwise proceeding normally; DESKHOP -- the intended
-    config-mode path -- is preferred, and the ambiguity is surfaced rather
-    than silently resolved.
+    config-mode path -- is preferred. Returns (volume, both_appeared) --
+    the ambiguity is returned as data, not printed, so that a caller (the
+    CLI layer, in a later task) can decide how or whether to surface it.
+    This module has no business deciding that; everywhere else it reports
+    through FlashError text, not side-channel output.
+
+    Returns (None, False) if neither volume is in new_volumes.
     """
-    if DESKHOP_VOLUME in new_volumes and BOOTLOADER_VOLUME in new_volumes:
-        print(
-            "dhctl: board %s: both %s and %s appeared; preferring %s"
-            % (role, DESKHOP_VOLUME, BOOTLOADER_VOLUME, DESKHOP_VOLUME),
-            file=sys.stderr,
-        )
-        return DESKHOP_VOLUME
+    both = DESKHOP_VOLUME in new_volumes and BOOTLOADER_VOLUME in new_volumes
     if DESKHOP_VOLUME in new_volumes:
-        return DESKHOP_VOLUME
+        return DESKHOP_VOLUME, both
     if BOOTLOADER_VOLUME in new_volumes:
-        return BOOTLOADER_VOLUME
-    return None
+        return BOOTLOADER_VOLUME, both
+    return None, False
 
 
 def _copy_uf2(volume, uf2):
@@ -136,12 +134,13 @@ def _enter_config_mode(board):
 def flash_board(board, build_id, uf2=UF2_PATH, timeout=30.0):
     """Flashes one board and verifies the running build id afterwards.
 
-    fd contract: `board` must be OPEN when this is called, and is left
-    OPEN on success. On a FlashError raised partway through, the board is
-    left CLOSED (entering config mode always closes it, one way or
-    another) -- a caller that retries without reopening it will hit
-    `os.write(None, ...)` inside Board.send(). Callers that retry must
-    call board.open() again first.
+    fd contract: `board` must be OPEN when this is called. On success it
+    is left open, re-resolved to its post-reboot tty. On failure it may be
+    left either open or closed, depending on exactly how far the sequence
+    got before raising -- so a caller that retries should simply call
+    board.open() again rather than assume a particular state. That is
+    safe regardless: Board.open() closes any existing fd first, so
+    reopening an already-open board cannot leak a descriptor.
     """
     if not os.path.exists(uf2):
         raise FlashError("Firmware image %s does not exist. Build first." % uf2)
@@ -188,7 +187,10 @@ def flash_board(board, build_id, uf2=UF2_PATH, timeout=30.0):
             % (role, DESKHOP_VOLUME, BOOTLOADER_VOLUME, timeout, method))
 
     new_volumes = _mounted_volumes() - pre_existing
-    volume = _choose_volume(new_volumes, role)
+    # both_appeared is carried, not acted on, here -- flash_board itself
+    # has no output channel for "unusual but not a failure" information;
+    # a later (CLI) task decides how to surface it to the user.
+    volume, both_appeared = _choose_volume(new_volumes)
     if volume is None:
         raise FlashError(
             "Board %s: a volume appeared and then disappeared before it "
