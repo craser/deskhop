@@ -1109,5 +1109,264 @@ class TestFlashBoardVerification(unittest.TestCase):
                 flash_mod.flash_board(board, build_id="cafef00d", uf2="/fake/deskhop.uf2")
 
         self.assertIn(board.serial, str(ctx.exception))
+
+
+import tempfile
+
+import dhctl_lib.logcap as logcap_mod
+from dhctl_lib.logcap import (
+    CaptureResult, VALID_CATEGORIES, capture, parse_categories, session_dir,
+    set_categories,
+)
+
+
+class TestParseCategories(unittest.TestCase):
+    def test_comma_separated(self):
+        self.assertEqual(parse_categories("usb,hidin"), ["usb", "hidin"])
+
+    def test_strips_whitespace(self):
+        self.assertEqual(parse_categories(" usb , hidin "), ["usb", "hidin"])
+
+    def test_all_expands_to_keyword(self):
+        self.assertEqual(parse_categories("all"), ["all"])
+
+    def test_empty_is_empty_list(self):
+        self.assertEqual(parse_categories(""), [])
+
+    def test_rejects_unknown_category(self):
+        with self.assertRaises(ValueError):
+            parse_categories("usb,nonsense")
+
+    def test_rejects_unknown_category_names_the_valid_ones(self):
+        """A typo like "hidn" must fail loudly and usefully, not just
+        raise -- the message should list what IS valid so a human can spot
+        the typo immediately."""
+        with self.assertRaises(ValueError) as ctx:
+            parse_categories("hidn")
+        message = str(ctx.exception)
+        self.assertIn("hidn", message)
+        for cat in VALID_CATEGORIES:
+            self.assertIn(cat, message)
+
+
+class TestSessionDir(unittest.TestCase):
+    def test_creates_directory_under_repo_root_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(logcap_mod, "REPO_ROOT", tmp):
+                path = session_dir("myrun")
+
+            self.assertTrue(os.path.isdir(path))
+            self.assertEqual(os.path.dirname(path), os.path.join(tmp, "logs"))
+            self.assertTrue(os.path.basename(path).endswith("-myrun"))
+
+    def test_name_is_embedded_verbatim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(logcap_mod, "REPO_ROOT", tmp):
+                path = session_dir("board-b-usb-state")
+
+            self.assertTrue(os.path.basename(path).endswith("-board-b-usb-state"))
+
+
+class FakeLogBoard(Board):
+    """A Board whose command()/read_lines() are fully scripted and
+    instrumented, rather than reusing the shared FakeBoard fixture: this
+    module needs to prove an *ordering* (all setup for every board, then a
+    drain for every board, then recording), and that requires each
+    read_lines() call to return different content depending on how many
+    times it has already been called -- something FakeBoard's single
+    shared queue cannot express.
+
+    `events` is a list shared across every board in a test, so the whole
+    fleet's interleaving can be inspected.
+    """
+
+    def __init__(self, tty, role, drain_lines, capture_lines, events):
+        super().__init__(tty=tty, serial="FAKE-" + role)
+        self.role = role
+        self.sent = []
+        self._drain_lines = list(drain_lines)
+        self._capture_lines = list(capture_lines)
+        self._events = events
+        self._read_lines_calls = 0
+
+    def open(self):
+        pass
+
+    def close(self):
+        pass
+
+    def command(self, cmd, timeout=2.0):
+        self.sent.append(cmd)
+        self._events.append(("cmd", self.role, cmd))
+        return Reply(ok=True)
+
+    def read_lines(self, timeout):
+        self._read_lines_calls += 1
+        call_index = self._read_lines_calls
+        self._events.append(("read_lines_start", self.role, call_index))
+        lines = self._drain_lines if call_index == 1 else self._capture_lines
+        for line in lines:
+            self._events.append(("yield", self.role, line))
+            yield line
+
+
+class TestSetCategories(unittest.TestCase):
+    def test_resets_mask_before_enabling_requested_categories(self):
+        """Lesson 1: the mask must never be assumed. Every call must reset
+        to all-off first, then enable only what was requested -- not just
+        enable what was asked for on top of whatever was already set."""
+        b = FakeLogBoard("/dev/cu.fakeA", "A", [], [], [])
+        set_categories(b, ["usb", "state"])
+        self.assertEqual(b.sent, ["log all off", "log usb on", "log state on"])
+
+    def test_empty_categories_still_resets_the_mask(self):
+        b = FakeLogBoard("/dev/cu.fakeA", "A", [], [], [])
+        set_categories(b, [])
+        self.assertEqual(b.sent, ["log all off"])
+
+
+class TestCaptureDuplicateTty(unittest.TestCase):
+    def test_raises_before_touching_either_board(self):
+        """Lesson 3: two readers on one tty steal each other's bytes and
+        produce output that looks like a firmware defect. capture() must
+        refuse outright, and must not have sent anything to either board
+        first."""
+        events = []
+        a = FakeLogBoard("/dev/cu.shared", "A", [], [], events)
+        b = FakeLogBoard("/dev/cu.shared", "B", [], [], events)
+
+        with self.assertRaises(ValueError) as ctx:
+            capture({"A": a, "B": b}, out_dir="/nonexistent",
+                    categories=["usb"], duration=0.05)
+
+        self.assertIn("/dev/cu.shared", str(ctx.exception))
+        self.assertEqual(a.sent, [])
+        self.assertEqual(b.sent, [])
+
+    def test_different_ttys_are_fine(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            events = []
+            a = FakeLogBoard("/dev/cu.fakeA", "A", [], [], events)
+            b = FakeLogBoard("/dev/cu.fakeB", "B", [], [], events)
+            capture({"A": a, "B": b}, out_dir=tmp, categories=["usb"],
+                    duration=0.05)
+            # No exception; both boards got their mask reset.
+            self.assertIn("log all off", a.sent)
+            self.assertIn("log all off", b.sent)
+
+
+class TestCaptureSetupOrdering(unittest.TestCase):
+    def test_all_setup_and_drain_precede_on_ready_and_recording(self):
+        """Lesson 2: the HID descriptor dump fires at USB mount time. If
+        any board's category setup or stale-buffer drain were still
+        pending when a caller invited a human to plug in a device, the
+        single most useful diagnostic could be missed silently. capture()
+        must finish EVERY board's setup and drain before on_ready fires,
+        and on_ready must fire before any board starts the recording
+        read_lines() call."""
+        events = []
+        a = FakeLogBoard("/dev/cu.fakeA", "A",
+                          drain_lines=["[1] stale from A"],
+                          capture_lines=["[2] USB: real A line"],
+                          events=events)
+        b = FakeLogBoard("/dev/cu.fakeB", "B",
+                          drain_lines=["[1] stale from B"],
+                          capture_lines=["[2] USB: real B line"],
+                          events=events)
+
+        ready_calls = []
+
+        def on_ready():
+            ready_calls.append(len(events))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            capture({"A": a, "B": b}, out_dir=tmp, categories=["usb"],
+                    duration=0.05, on_ready=on_ready, settle=0.01)
+
+        self.assertEqual(len(ready_calls), 1)
+        ready_index = ready_calls[0]
+
+        # Everything before on_ready must be a "cmd" or a first (drain)
+        # read_lines/yield -- never a second-call (recording) event.
+        before = events[:ready_index]
+        after = events[ready_index:]
+
+        # No drain-phase board yielded its *capture* line, and no board's
+        # second (recording) read_lines() call started, before on_ready.
+        self.assertNotIn(("yield", "A", "[2] USB: real A line"), before)
+        self.assertNotIn(("yield", "B", "[2] USB: real B line"), before)
+        self.assertNotIn(("read_lines_start", "A", 2), before)
+        self.assertNotIn(("read_lines_start", "B", 2), before)
+
+        # And the stale drain content for both boards was already consumed
+        # (both boards' first read_lines() call happened) before on_ready.
+        self.assertIn(("read_lines_start", "A", 1), before)
+        self.assertIn(("read_lines_start", "B", 1), before)
+
+        # Mask setup for both boards also happened before on_ready.
+        self.assertIn(("cmd", "A", "log all off"), before)
+        self.assertIn(("cmd", "B", "log all off"), before)
+
+        self.assertTrue(after)  # recording did happen after on_ready
+
+
+class TestCapture(unittest.TestCase):
+    def test_writes_one_file_per_role_with_captured_lines(self):
+        events = []
+        a = FakeLogBoard("/dev/cu.fakeA", "A", drain_lines=[],
+                          capture_lines=["[1] USB: hello", "[2] STATE: world"],
+                          events=events)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            results = capture({"A": a}, out_dir=tmp, categories=["usb"],
+                               duration=0.05)
+
+            self.assertEqual(set(results.keys()), {"A"})
+            result = results["A"]
+            self.assertIsInstance(result, CaptureResult)
+            self.assertEqual(result.path, os.path.join(tmp, "board-a.log"))
+            self.assertTrue(os.path.isfile(result.path))
+            with open(result.path) as fh:
+                content = fh.read()
+            self.assertEqual(
+                content, "[1] USB: hello\n[2] STATE: world\n")
+            self.assertEqual(result.lost, 0)
+
+    def test_counts_lost_bytes_without_hiding_the_line(self):
+        """Lesson 4: a LOST: line means the ring overflowed and the
+        capture is incomplete. It must still appear in the file (nothing
+        is hidden from the raw log) but its count must also be surfaced
+        on the result so a caller doesn't have to go hunting for it in a
+        multi-thousand-line file."""
+        events = []
+        a = FakeLogBoard(
+            "/dev/cu.fakeA", "A", drain_lines=[],
+            capture_lines=[
+                "[1] USB: hello",
+                "[2] LOST: 42 bytes (core0)",
+                "[3] LOST: 8 bytes (core1)",
+            ],
+            events=events)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            results = capture({"A": a}, out_dir=tmp, categories=["usb"],
+                               duration=0.05)
+
+            self.assertEqual(results["A"].lost, 50)
+            with open(results["A"].path) as fh:
+                content = fh.read()
+            self.assertIn("LOST: 42 bytes", content)
+            self.assertIn("LOST: 8 bytes", content)
+
+    def test_role_used_lowercase_in_filename(self):
+        events = []
+        b = FakeLogBoard("/dev/cu.fakeB", "B", drain_lines=[],
+                          capture_lines=[], events=events)
+        with tempfile.TemporaryDirectory() as tmp:
+            results = capture({"B": b}, out_dir=tmp, categories=[],
+                               duration=0.05)
+        self.assertEqual(results["B"].path, os.path.join(tmp, "board-b.log"))
+
+
 if __name__ == "__main__":
     unittest.main()
