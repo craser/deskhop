@@ -77,6 +77,70 @@ class TestReplyCollector(unittest.TestCase):
             ],
         )
 
+    def test_ok_frame_must_end_with_angle_bracket(self):
+        """<ok> frame must end exactly at the closing bracket, not continue."""
+        c = ReplyCollector()
+        # Line starting with <ok but continuing past > should be treated as log, not reply
+        r = c.feed("<ok pong> and then some trailing text")
+        self.assertIsNone(r)
+        self.assertEqual(c.logs, ["<ok pong> and then some trailing text"])
+
+    def test_begin_frame_must_end_with_angle_bracket(self):
+        """<begin> frame must end exactly at the closing bracket, not continue."""
+        c = ReplyCollector()
+        # Line starting with <begin but continuing past > should be treated as log, not frame
+        r = c.feed("<begin whoami> extra text")
+        self.assertIsNone(r)
+        self.assertEqual(c.logs, ["<begin whoami> extra text"])
+
+    def test_reset_clears_block_state(self):
+        """reset() should clear block state but preserve logs."""
+        c = ReplyCollector()
+        c.feed("[1] some log")
+        c.feed("<begin whoami>")
+        c.feed("role=A")
+        c.reset()
+        # Logs preserved, block state cleared
+        self.assertEqual(c.logs, ["[1] some log"])
+        # Feeding a plain line after reset should go to logs, not a dead buffer
+        r = c.feed("plain text line")
+        self.assertIsNone(r)
+        self.assertEqual(c.logs, ["[1] some log", "plain text line"])
+
+    def test_ok_abandons_unterminated_block(self):
+        """An <ok> reply while block is open should save orphaned lines and close block."""
+        c = ReplyCollector()
+        c.feed("<begin whoami>")
+        c.feed("role=B")
+        c.feed("version=123")
+        # Single-line reply while block is still open
+        r = c.feed("<ok pong>")
+        self.assertIsNotNone(r)
+        self.assertTrue(r.ok)
+        self.assertEqual(r.lines, ["pong"])
+        # Orphaned block lines should be in logs
+        self.assertEqual(c.logs, ["role=B", "version=123"])
+        # Block state should be cleared
+        c.feed("plain text after reply")
+        self.assertEqual(c.logs, ["role=B", "version=123", "plain text after reply"])
+
+    def test_err_abandons_unterminated_block(self):
+        """An <err> reply while block is open should save orphaned lines and close block."""
+        c = ReplyCollector()
+        c.feed("<begin whoami>")
+        c.feed("role=B")
+        c.feed("[12] log line")
+        # Single-line error reply while block is still open
+        r = c.feed("<err something failed>")
+        self.assertIsNotNone(r)
+        self.assertFalse(r.ok)
+        self.assertEqual(r.error, "something failed")
+        # Orphaned block lines and logs should all be in logs (log line added first, then orphaned block content)
+        self.assertEqual(c.logs, ["[12] log line", "role=B"])
+        # Block state should be cleared
+        c.feed("plain text after error")
+        self.assertEqual(c.logs, ["[12] log line", "role=B", "plain text after error"])
+
 
 if __name__ == "__main__":
     unittest.main()

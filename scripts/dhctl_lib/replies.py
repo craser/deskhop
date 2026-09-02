@@ -49,6 +49,11 @@ class ReplyCollector:
         self._block = None
         self._lines = []
 
+    def reset(self):
+        """Clear block state but preserve logs. Used when reopening port after disconnect."""
+        self._block = None
+        self._lines = []
+
     def feed(self, line):
         """Feed one line. Returns a Reply if one just completed, else None."""
         line = line.strip()
@@ -71,10 +76,20 @@ class ReplyCollector:
 
         m = _OK.match(line)
         if m:
+            # If a block was open, save orphaned lines and clear block state
+            if self._block is not None:
+                self.logs.extend(self._lines)
+                self._block = None
+                self._lines = []
             return Reply(ok=True, lines=[m.group(1)] if m.group(1) else [])
 
         m = _ERR.match(line)
         if m:
+            # If a block was open, save orphaned lines and clear block state
+            if self._block is not None:
+                self.logs.extend(self._lines)
+                self._block = None
+                self._lines = []
             return Reply(ok=False, error=m.group(1))
 
         # Log lines (anything starting with [) always go to logs, never block content
