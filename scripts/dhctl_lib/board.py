@@ -20,6 +20,7 @@ class Board:
         self.build_id = None
         self.version = None
         self.board_id = None
+        self.last_logs = []
         self._fd = None
         self._buf = b""
 
@@ -71,9 +72,16 @@ class Board:
                 time.sleep(0.01)
 
     def command(self, cmd, timeout=2.0):
-        """Sends a command and returns its Reply, or None on timeout.
+        """Sends a command and returns its Reply, or None if no complete
+        reply arrived within the timeout.
 
-        Log lines arriving while we wait are collected, not discarded.
+        None covers two distinct situations that look identical to a
+        caller: a genuinely silent/wedged board, and a run of lines that
+        never completed a reply frame. Either way, whatever was collected
+        during the wait (log lines, and any orphaned block content) is
+        preserved on self.last_logs so a caller debugging a hang has some
+        evidence rather than nothing. Log lines arriving while we wait are
+        always collected, never discarded.
         """
         self.send(cmd)
         collector = ReplyCollector()
@@ -82,6 +90,7 @@ class Board:
         while True:
             line = self._next_line(deadline)
             if line is None:
+                self.last_logs = collector.logs
                 return None
             reply = collector.feed(line)
             if reply is not None:

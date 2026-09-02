@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -314,6 +315,64 @@ class TestBoardCommand(unittest.TestCase):
         self.assertTrue(b.identify())
         self.assertEqual(b.board_id, "E6636825933CA036")
 
+    def test_command_timeout_preserves_last_logs(self):
+        """Finding 2 (review round 1): when command() returns None -- either
+        a true timeout or a run of lines that never completed a reply frame
+        -- whatever was collected must survive on self.last_logs, so a human
+        debugging a hang has evidence instead of nothing."""
+        b = FakeBoard(["[1] USB: some log line", "not a recognized frame"])
+        r = b.command("ping", timeout=0.01)
+        self.assertIsNone(r)
+        self.assertEqual(
+            b.last_logs,
+            ["[1] USB: some log line", "not a recognized frame"])
+
+    def test_role_independent_of_serial_and_tty(self):
+        """Finding 4 (review round 1): role must come from the firmware's
+        whoami reply, never from the tty path or the serial passed to the
+        constructor -- a moved cable must not silently flash the wrong
+        board. Mirrors a live hardware check: a Board constructed with a
+        deliberately misleading serial/tty still reports the role the
+        firmware's whoami says, not the label implied by the path."""
+        b = FakeBoard(["<begin whoami>", "role=B", "version=170",
+                       "build_id=a666b94", "board_id=E6636825933D5032",
+                       "<end whoami>"])
+        b.serial = "presumed-A-by-path"
+        b.tty = "/dev/cu.usbmodemPRESUMED_A"
+        self.assertTrue(b.identify())
+        self.assertEqual(b.role, "B")
+
+
+class TestReadLines(unittest.TestCase):
+    """Finding 6 (review round 1): read_lines() had no direct test; its
+    behaviour was only inferred from _next_line's tests."""
+
+    def test_read_lines_yields_all_lines(self):
+        b = FakeBoard(["line1", "line2", "line3"])
+        self.assertEqual(
+            list(b.read_lines(timeout=1.0)), ["line1", "line2", "line3"])
+
+    def test_read_lines_terminates_cleanly_when_stream_dies_mid_iteration(self):
+        """A stream that ends mid-iteration (e.g. OSError from a board
+        reboot) must end the generator cleanly -- yielding whatever was
+        already buffered, then stopping without raising."""
+        b = Board(tty="/dev/null", serial="FAKE")
+        b._fd = 99
+        b._buf = b"line1\nline2\n"
+
+        def fake_read(fd, n):
+            raise OSError(6, "Device not configured")
+
+        import dhctl_lib.board as board_mod
+        orig_read = board_mod.os.read
+        board_mod.os.read = fake_read
+        try:
+            lines = list(b.read_lines(timeout=1.0))
+        finally:
+            board_mod.os.read = orig_read
+
+        self.assertEqual(lines, ["line1", "line2"])
+
 
 class TestNextLineOSError(unittest.TestCase):
     """Amendment 2: a reboot mid-read raises OSError (Errno 6, not just
@@ -355,6 +414,119 @@ class TestNextLineOSError(unittest.TestCase):
         elapsed = time.time() - start
         self.assertIsNone(line)
         self.assertGreaterEqual(elapsed, 0.04)
+
+
+import dhctl_lib.discover as discover_mod
+
+
+class TestDiscoverErrorHandling(unittest.TestCase):
+    """Finding 1 and Finding 3 (review round 1): discover()/require() must
+    not crash or leak fds on the error paths a hotplug race or a
+    misconfigured pair of boards can trigger."""
+
+    def test_open_called_process_error_is_skipped_not_raised(self):
+        """A board can vanish between find_boards()'s ioreg enumeration and
+        the stty call open() makes -- an ordinary hotplug race, and hotplug
+        is constant in this workflow. stty failure raises
+        subprocess.CalledProcessError, which is NOT an OSError subclass, so
+        discover() must catch it too and skip that candidate rather than
+        propagate a traceback."""
+        import dhctl_lib.board as board_mod
+
+        orig_find_boards = discover_mod.find_boards
+        orig_set_line_settings = board_mod.set_line_settings
+
+        def fake_find_boards():
+            return [{"serial": "GONE", "tty": "/dev/cu.usbmodemGONE"}]
+
+        def fake_set_line_settings(tty, baud):
+            raise subprocess.CalledProcessError(1, ["stty"])
+
+        discover_mod.find_boards = fake_find_boards
+        board_mod.set_line_settings = fake_set_line_settings
+        try:
+            result = discover_mod.discover()
+        finally:
+            discover_mod.find_boards = orig_find_boards
+            board_mod.set_line_settings = orig_set_line_settings
+
+        self.assertEqual(result, {})
+
+    def test_duplicate_role_closes_all_boards_before_raising(self):
+        """When two boards both report the same role, every Board already
+        opened -- including the duplicate that triggered the error --
+        must be closed before DiscoveryError propagates."""
+        closed = []
+
+        class FakeDiscoverBoard:
+            def __init__(self, tty, serial):
+                self.tty = tty
+                self.serial = serial
+                self.role = None
+
+            def open(self):
+                pass
+
+            def close(self):
+                closed.append(self.tty)
+
+            def identify(self):
+                self.role = "A"  # both boards claim role A
+                return True
+
+        orig_board_cls = discover_mod.Board
+        orig_find_boards = discover_mod.find_boards
+        discover_mod.Board = FakeDiscoverBoard
+        discover_mod.find_boards = lambda: [
+            {"serial": "S1", "tty": "/dev/cu.one"},
+            {"serial": "S2", "tty": "/dev/cu.two"},
+        ]
+        try:
+            with self.assertRaises(discover_mod.DiscoveryError):
+                discover_mod.discover()
+        finally:
+            discover_mod.Board = orig_board_cls
+            discover_mod.find_boards = orig_find_boards
+
+        self.assertEqual(sorted(closed), ["/dev/cu.one", "/dev/cu.two"])
+
+    def test_require_closes_boards_before_raising_on_missing_role(self):
+        """require() raising for a missing role must close every Board
+        discover() already opened and identified, not leak their fds --
+        important since require() inside a wait-for-boards retry loop is a
+        natural pattern for this CLI."""
+        closed = []
+
+        class FakeDiscoverBoard:
+            def __init__(self, tty, serial):
+                self.tty = tty
+                self.serial = serial
+                self.role = None
+
+            def open(self):
+                pass
+
+            def close(self):
+                closed.append(self.tty)
+
+            def identify(self):
+                self.role = "A"
+                return True
+
+        orig_board_cls = discover_mod.Board
+        orig_find_boards = discover_mod.find_boards
+        discover_mod.Board = FakeDiscoverBoard
+        discover_mod.find_boards = lambda: [
+            {"serial": "S1", "tty": "/dev/cu.one"},
+        ]
+        try:
+            with self.assertRaises(discover_mod.DiscoveryError):
+                discover_mod.require(["A", "B"])
+        finally:
+            discover_mod.Board = orig_board_cls
+            discover_mod.find_boards = orig_find_boards
+
+        self.assertEqual(closed, ["/dev/cu.one"])
 
 
 if __name__ == "__main__":
