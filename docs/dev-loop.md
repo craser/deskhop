@@ -31,8 +31,10 @@ mistake for a firmware bug.
 1. Edit source.
 2. `./scripts/dhctl flash --board both`
    Builds, flashes both boards with no interaction, and verifies that each
-   board reports the build id that was just built. Takes about 18 seconds
-   end to end.
+   board reports the build id that was just built. Measured on hardware:
+   roughly 60 s including a clean Docker build, roughly 40 s with
+   `--skip-build`. The build dominates the difference, so `--skip-build` is
+   the fast path when the firmware hasn't changed since the last build.
 3. `./scripts/dhctl session <name> --cat usb,desc,parse,hidin,hidout`
    Flashes, starts capture on both boards, and prints `READY:` once — and
    only once — log categories are enabled and any stale buffered output has
@@ -74,10 +76,11 @@ looks wrong is the root cause.
 
 `unhandled usage` lines in the `parse` category are the most common root
 cause for an unsupported device: the device claims a usage the parser drops
-on the floor. A real example found during this project: a keyboard exposing
-usage page `0xff60` (the QMK/VIA vendor raw-HID interface) sent 32-byte
-reports DeskHop silently discarded — previously invisible, now a `parse`-level
-`unhandled usage` line.
+on the floor. A real example found during this project, from an actual hardware
+capture (not a hypothetical): a keyboard exposing usage page `0xff60` (the
+QMK/VIA vendor raw-HID interface) sent 32-byte reports DeskHop silently
+discarded — previously invisible, now a `parse`-level `unhandled usage`
+line.
 
 ## Commands
 
@@ -112,6 +115,18 @@ Only if all three steps fail does a physical action become necessary, and
 `dhctl` says so explicitly rather than hanging. In that case: hold the
 board's BOOTSEL button while reconnecting its USB cable, then run
 `./scripts/dhctl flash --board <role>`.
+
+## Why `build_debug/` Is Separate From `build/`
+
+Debug builds live in `build_debug/`; production builds live in `build/`.
+This is not cosmetic: CMake cache variables are sticky. If a debug build and
+a production build shared one build directory, a later production build
+would inherit `DH_DEBUG=ON` and a stale `DH_BUILD_ID` left over in the cache
+from whichever debug build ran last — silently producing a "release" binary
+that is actually a debug build reporting someone else's build id. That is
+exactly the failure `dhctl flash`'s build-id verification exists to catch,
+so reusing one directory by hand defeats that safety check without any
+warning that it happened.
 
 ## A Note on Flash Headroom
 

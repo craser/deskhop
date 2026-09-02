@@ -60,6 +60,9 @@ cable, then `./scripts/dhctl flash --board <role>`.
 - **Keyboard for the hotkey must be plugged into the DeskHop, not the Mac.**
 - `LOST: n bytes` in a log means the capture is incomplete — don't trust it.
 - Never run two captures against the same board at once.
-- Debug builds live in `build_debug/`, not `build/`.
+- Debug builds live in `build_debug/`, not `build/` — CMake cache
+  variables are sticky, so sharing one directory lets a later build
+  silently inherit a stale `DH_DEBUG`/`DH_BUILD_ID` and produce a
+  binary that lies about its own version.
 - Linker "FLASH 100%" is not a headroom signal — `.pad` fills it by design.
   Check `.pad`'s size in `build_debug/deskhop.elf.map` instead.
