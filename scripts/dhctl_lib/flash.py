@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import time
 
 from .build import UF2_PATH
@@ -39,8 +40,60 @@ def wait_for(predicate, timeout, interval=0.25):
         time.sleep(interval)
 
 
+def _mounted_volumes():
+    """Returns the subset of {DESKHOP_VOLUME, BOOTLOADER_VOLUME} currently
+    mounted on this machine. Both paths are machine-global -- they say
+    nothing about which board (if any) they belong to -- which is exactly
+    why every caller here treats "already mounted" as a reason to stop, not
+    a reason to guess."""
+    return {v for v in (DESKHOP_VOLUME, BOOTLOADER_VOLUME) if os.path.isdir(v)}
+
+
+def _choose_volume(new_volumes, role):
+    """Picks which of the volumes that newly appeared during this call to
+    flash. Only ever called with volumes confirmed to have appeared during
+    THIS flash_board() invocation (see the pre-trigger snapshot in
+    flash_board) -- never with a volume that happened to already be
+    mounted from something else.
+
+    Both appearing at once is unusual (it would mean the board raced
+    between config mode and the ROM bootloader) but not a reason to abort
+    a flash that is otherwise proceeding normally; DESKHOP -- the intended
+    config-mode path -- is preferred, and the ambiguity is surfaced rather
+    than silently resolved.
+    """
+    if DESKHOP_VOLUME in new_volumes and BOOTLOADER_VOLUME in new_volumes:
+        print(
+            "dhctl: board %s: both %s and %s appeared; preferring %s"
+            % (role, DESKHOP_VOLUME, BOOTLOADER_VOLUME, DESKHOP_VOLUME),
+            file=sys.stderr,
+        )
+        return DESKHOP_VOLUME
+    if DESKHOP_VOLUME in new_volumes:
+        return DESKHOP_VOLUME
+    if BOOTLOADER_VOLUME in new_volumes:
+        return BOOTLOADER_VOLUME
+    return None
+
+
 def _copy_uf2(volume, uf2):
-    shutil.copy(uf2, volume)
+    """Copies the .uf2 onto the mass-storage volume.
+
+    Uses copyfile, not copy: copy() also chmods the destination afterward,
+    and on the RPI-RP2 (ROM bootloader) recovery path the bootloader tears
+    the volume down the instant the final UF2 block lands -- so that chmod
+    can run against a filesystem that has already vanished, raising an
+    OSError that looks like a failed flash even though the flash actually
+    succeeded. An OSError from the copy itself is given the same benefit
+    of the doubt: it is swallowed here as provisional success, and it is
+    the unmount wait and the build-id check downstream in flash_board that
+    actually adjudicate whether the flash worked, not this function.
+    """
+    dest = os.path.join(volume, os.path.basename(uf2))
+    try:
+        shutil.copyfile(uf2, dest)
+    except OSError:
+        pass
     subprocess.run(["sync"], check=False)
 
 
@@ -57,10 +110,17 @@ def _enter_config_mode(board):
     # == 1200 AND DTR deasserted before it treats this as a bootloader
     # request (this is a KVM that owns the user's keyboard, so an
     # incidental port probe firing the bootloader would strand them with
-    # no input device). Setting the baud alone does not deassert DTR: DTR
-    # only drops when the fd is actually closed. So the close() below is
-    # not cleanup, it is THE step that fires the trigger -- do not
-    # "simplify" this by dropping it.
+    # no input device).
+    #
+    # On BSD/macOS, DTR is deasserted only on the FINAL close of a tty, not
+    # on every close -- so the os.close() below only fires the trigger if
+    # it is truly the last fd on this port. board's own fd is still open
+    # at this point, so it must be closed FIRST. Get this order wrong (or
+    # have anything else, e.g. a `screen` session, holding the port) and
+    # the touch's close() is not the last close, DTR never actually drops,
+    # and the trigger silently does not fire.
+    board.close()
+
     try:
         set_line_settings(board.tty, 1200)
         fd = os.open(board.tty, os.O_RDWR | os.O_NOCTTY)
@@ -74,31 +134,66 @@ def _enter_config_mode(board):
 
 
 def flash_board(board, build_id, uf2=UF2_PATH, timeout=30.0):
-    """Flashes one board and verifies the running build id afterwards."""
+    """Flashes one board and verifies the running build id afterwards.
+
+    fd contract: `board` must be OPEN when this is called, and is left
+    OPEN on success. On a FlashError raised partway through, the board is
+    left CLOSED (entering config mode always closes it, one way or
+    another) -- a caller that retries without reopening it will hit
+    `os.write(None, ...)` inside Board.send(). Callers that retry must
+    call board.open() again first.
+    """
     if not os.path.exists(uf2):
         raise FlashError("Firmware image %s does not exist. Build first." % uf2)
 
     serial = board.serial
     role = board.role or board.tty
 
+    # Both DESKHOP_VOLUME and BOOTLOADER_VOLUME are machine-global paths,
+    # but this is a per-board operation. If either is already mounted --
+    # another board mid-flash, or a previous run that aborted without
+    # unmounting -- any_volume()-style polling below would see it
+    # immediately and this call would copy the new image onto whichever
+    # board that stale mount actually belongs to, not this one. Refuse
+    # instead of guessing.
+    pre_existing = _mounted_volumes()
+    if pre_existing:
+        raise FlashError(
+            "Board %s: %s already mounted before this flash began. This "
+            "usually means another board is mid-flash, or a previous run "
+            "aborted without the volume unmounting. Resolve that (eject "
+            "the stale volume, or wait for the other flash to finish) "
+            "before retrying -- otherwise the .uf2 could land on the "
+            "wrong board." % (role, ", ".join(sorted(pre_existing))))
+
     method = _enter_config_mode(board)
-    board.close()
+    board.close()  # no-op if _enter_config_mode already closed it
     time.sleep(REBOOT_LATENCY)
 
     # Layer 3: whichever volume shows up, flash to it. A CRC failure in the
     # firmware's staging path erases the first sector and drops to the ROM
-    # bootloader, so RPI-RP2 appearing is a recoverable state, not a dead end.
-    def any_volume():
-        return os.path.isdir(DESKHOP_VOLUME) or os.path.isdir(BOOTLOADER_VOLUME)
+    # bootloader, so RPI-RP2 appearing is a recoverable state, not a dead
+    # end. The volume selected must be one that appeared DURING this call,
+    # never one already present in pre_existing (there shouldn't be any,
+    # since the precondition above refuses otherwise -- this is the second
+    # half of that same guarantee).
+    def any_new_volume():
+        return bool(_mounted_volumes() - pre_existing)
 
-    if not wait_for(any_volume, timeout):
+    if not wait_for(any_new_volume, timeout):
         raise FlashError(
             "Board %s: neither %s nor %s appeared within %.0fs after the %s "
             "trigger. The board may be wedged; press its BOOTSEL button while "
             "reconnecting USB to recover."
             % (role, DESKHOP_VOLUME, BOOTLOADER_VOLUME, timeout, method))
 
-    volume = DESKHOP_VOLUME if os.path.isdir(DESKHOP_VOLUME) else BOOTLOADER_VOLUME
+    new_volumes = _mounted_volumes() - pre_existing
+    volume = _choose_volume(new_volumes, role)
+    if volume is None:
+        raise FlashError(
+            "Board %s: a volume appeared and then disappeared before it "
+            "could be selected; retry." % role)
+
     time.sleep(0.5)  # let the mount settle before writing
     _copy_uf2(volume, uf2)
 
@@ -107,7 +202,14 @@ def flash_board(board, build_id, uf2=UF2_PATH, timeout=30.0):
 
     # Wait for the board to come back and confirm it is running our image.
     def reappeared():
-        return any(b["serial"] == serial for b in find_boards())
+        # find_boards() shells out to ioreg; a single transient failure
+        # here must not abort the whole flash -- treat it as "not seen
+        # yet" and keep polling until the timeout.
+        try:
+            boards = find_boards()
+        except subprocess.CalledProcessError:
+            return False
+        return any(b["serial"] == serial for b in boards)
 
     if not wait_for(reappeared, timeout):
         raise FlashError(
@@ -116,11 +218,29 @@ def flash_board(board, build_id, uf2=UF2_PATH, timeout=30.0):
 
     time.sleep(REENUM_SETTLE)  # allow the CDC interface to settle after enumeration
 
-    entry = next(b for b in find_boards() if b["serial"] == serial)
-    board.tty = entry["tty"]
-    board.open()
+    entry = next((b for b in find_boards() if b["serial"] == serial), None)
+    if entry is None:
+        raise FlashError(
+            "Board %s (serial %s) re-enumerated but then vanished again "
+            "before its tty could be resolved." % (role, serial))
 
-    if not board.identify():
+    board.tty = entry["tty"]
+
+    try:
+        board.open()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise FlashError(
+            "Board %s: could not reopen %s after flashing: %s"
+            % (role, board.tty, exc))
+
+    try:
+        identified = board.identify()
+    except OSError as exc:
+        raise FlashError(
+            "Board %s: whoami failed on a stale fd after flashing: %s"
+            % (role, exc))
+
+    if not identified:
         raise FlashError(
             "Board %s came back but did not answer whoami. If you flashed a "
             "release build, the control channel is compiled out." % role)

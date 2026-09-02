@@ -540,6 +540,10 @@ class TestBuildId(unittest.TestCase):
         self.assertEqual(format_build_id("abc1234", dirty=True), "abc1234-dirty")
 
 
+import io
+import contextlib
+from unittest import mock
+
 import dhctl_lib.flash as flash_mod
 from dhctl_lib.flash import wait_for, FlashError
 
@@ -562,6 +566,24 @@ class TestWaitFor(unittest.TestCase):
         self.assertTrue(wait_for(lambda: True, timeout=5.0, interval=1.0))
         self.assertLess(time.time() - start, 0.5)
 
+    def test_predicate_exception_propagates_immediately_rather_than_hanging(self):
+        """Finding 5 (fix round 1): wait_for() itself must not swallow an
+        exception from a raising predicate and silently retry until the
+        timeout -- that would turn a real bug into a long, silent hang.
+        It must fail fast instead. (Production code that wants a flaky
+        predicate to be *resilient* -- e.g. flash_board's reappeared() --
+        is responsible for catching its own transient errors before
+        wait_for ever sees them; see
+        test_reappeared_predicate_survives_transient_ioreg_failure in
+        TestFlashBoardVerification below.)"""
+        def boom():
+            raise RuntimeError("boom")
+
+        start = time.time()
+        with self.assertRaises(RuntimeError):
+            wait_for(boom, timeout=5.0, interval=0.01)
+        self.assertLess(time.time() - start, 1.0)
+
 
 class FakeFlashBoard:
     """Minimal stand-in for Board, used to drive _enter_config_mode without
@@ -573,20 +595,28 @@ class FakeFlashBoard:
         self.role = "A"
         self._command_reply = command_reply
         self.commands_sent = []
+        self.close_called = False
 
     def command(self, cmd, timeout=2.0):
         self.commands_sent.append(cmd)
         return self._command_reply
 
+    def close(self):
+        self.close_called = True
+
 
 class TestEnterConfigMode(unittest.TestCase):
-    """Correction 2: the 1200-baud fallback no longer triggers anything on
-    its own. The hardened firmware requires baud == 1200 AND DTR
-    deasserted (the standard Arduino "1200 bps touch"), and DTR only drops
-    when the fd is actually closed. These tests are deliberately run
-    against a fake, not real hardware -- exercising this path for real
-    drops a board into the ROM bootloader, which the task brief asks to
-    reserve for the deliberate end-to-end run, not an incidental unit test."""
+    """Correction 2 (task brief) / Finding 2 (fix round 1): the 1200-baud
+    fallback only works if the touch's os.close() is the LAST close of the
+    tty, because DTR is deasserted on the final close, not every close.
+    board's own fd must therefore be closed BEFORE the stty/open/close
+    touch runs -- not after, as flash_board's caller-side board.close()
+    would do. These tests are deliberately run against a fake, not real
+    hardware -- exercising this path for real drops a board into the ROM
+    bootloader, which the task brief asks to reserve for a deliberate
+    end-to-end run, not an incidental unit test. (Note: a fake cannot
+    observe actual DTR behaviour; what it CAN and does pin is the call
+    order the fix requires.)"""
 
     def test_config_command_answers_ok_short_circuits_fallback(self):
         board = FakeFlashBoard(Reply(ok=True, lines=["ok"]))
@@ -600,19 +630,29 @@ class TestEnterConfigMode(unittest.TestCase):
 
         self.assertEqual(method, "config")
         self.assertEqual(board.commands_sent, ["config"])
+        self.assertFalse(board.close_called)  # config worked; no fallback needed
         self.assertEqual(calls, [])  # fallback never touched
 
-    def test_no_reply_falls_back_to_1200_baud_then_open_then_close(self):
-        """The fallback must set 1200 baud, then OPEN the tty and CLOSE
-        it -- in that order -- because closing the fd is what deasserts
-        DTR and actually fires the bootloader trigger. Setting the baud
-        alone (the old behaviour) no longer does anything."""
+    def test_no_reply_closes_board_before_1200_baud_open_close(self):
+        """The fallback must, in order: close the board's own fd, THEN set
+        1200 baud, THEN open the tty, THEN close it. Getting board.close()
+        anywhere but first means the touch's close() is not the last close
+        of the port, so DTR never actually drops."""
         board = FakeFlashBoard(None)  # board never answers 'config'
         calls = []
 
         orig_set_line_settings = flash_mod.set_line_settings
         orig_open = flash_mod.os.open
         orig_close = flash_mod.os.close
+
+        # Route board.close() through the same call log by wrapping it.
+        orig_board_close = board.close
+
+        def logged_board_close():
+            calls.append(("board.close",))
+            orig_board_close()
+
+        board.close = logged_board_close
 
         flash_mod.set_line_settings = (
             lambda tty, baud: calls.append(("set_line_settings", tty, baud)))
@@ -627,9 +667,11 @@ class TestEnterConfigMode(unittest.TestCase):
             flash_mod.os.close = orig_close
 
         self.assertEqual(method, "bootsel")
+        self.assertTrue(board.close_called)
         self.assertEqual(
             calls,
             [
+                ("board.close",),
                 ("set_line_settings", "/dev/cu.fake", 1200),
                 ("open", "/dev/cu.fake"),
                 ("close", 42),
@@ -655,6 +697,7 @@ class TestEnterConfigMode(unittest.TestCase):
             flash_mod.os.close = orig_close
 
         self.assertEqual(method, "bootsel")
+        self.assertTrue(board.close_called)
         self.assertEqual(calls, ["set", "close"])
 
     def test_fallback_failure_raises_flash_error(self):
@@ -672,22 +715,97 @@ class TestEnterConfigMode(unittest.TestCase):
             flash_mod.set_line_settings = orig_set_line_settings
 
 
+class TestChooseVolume(unittest.TestCase):
+    """Finding 1(c) (fix round 1): if both volumes appeared, DESKHOP is
+    preferred, but the ambiguity must be surfaced, not silently resolved.
+    Factored out of flash_board so this is directly testable."""
+
+    def test_prefers_deskhop_when_both_present_and_notes_it(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            result = flash_mod._choose_volume(
+                {flash_mod.DESKHOP_VOLUME, flash_mod.BOOTLOADER_VOLUME}, role="A")
+        self.assertEqual(result, flash_mod.DESKHOP_VOLUME)
+        self.assertIn(flash_mod.BOOTLOADER_VOLUME, buf.getvalue())
+        self.assertIn(flash_mod.DESKHOP_VOLUME, buf.getvalue())
+
+    def test_deskhop_alone(self):
+        self.assertEqual(
+            flash_mod._choose_volume({flash_mod.DESKHOP_VOLUME}, role="A"),
+            flash_mod.DESKHOP_VOLUME)
+
+    def test_bootloader_alone(self):
+        self.assertEqual(
+            flash_mod._choose_volume({flash_mod.BOOTLOADER_VOLUME}, role="A"),
+            flash_mod.BOOTLOADER_VOLUME)
+
+    def test_neither_returns_none(self):
+        self.assertIsNone(flash_mod._choose_volume(set(), role="A"))
+
+
+class TestCopyUf2(unittest.TestCase):
+    """Finding 4 (fix round 1): shutil.copy() is copyfile + chmod, and on
+    the RPI-RP2 recovery path the bootloader can tear the volume down the
+    instant the last block lands -- so the chmod can raise OSError on a
+    flash that actually succeeded. _copy_uf2 must use copyfile (no chmod)
+    and swallow an OSError from the copy itself, leaving the real
+    pass/fail call to the unmount wait and build-id check in flash_board."""
+
+    def test_uses_copyfile_not_copy(self):
+        calls = []
+        orig_copyfile = flash_mod.shutil.copyfile
+        orig_copy = flash_mod.shutil.copy
+        flash_mod.shutil.copyfile = lambda src, dst: calls.append((src, dst))
+        flash_mod.shutil.copy = lambda src, dst: calls.append(("WRONG-copy", src, dst))
+        orig_run = flash_mod.subprocess.run
+        flash_mod.subprocess.run = lambda *a, **k: None
+        try:
+            flash_mod._copy_uf2("/Volumes/DESKHOP", "/fake/deskhop.uf2")
+        finally:
+            flash_mod.shutil.copyfile = orig_copyfile
+            flash_mod.shutil.copy = orig_copy
+            flash_mod.subprocess.run = orig_run
+
+        self.assertEqual(calls, [("/fake/deskhop.uf2", "/Volumes/DESKHOP/deskhop.uf2")])
+
+    def test_oserror_from_copy_is_swallowed(self):
+        """Simulates the volume vanishing mid-copy (RPI-RP2 tearing down
+        the instant the final block lands): must not raise."""
+        orig_copyfile = flash_mod.shutil.copyfile
+        orig_run = flash_mod.subprocess.run
+        flash_mod.shutil.copyfile = mock.Mock(
+            side_effect=OSError(2, "No such file or directory"))
+        flash_mod.subprocess.run = lambda *a, **k: None
+        try:
+            flash_mod._copy_uf2("/Volumes/RPI-RP2", "/fake/deskhop.uf2")  # must not raise
+        finally:
+            flash_mod.shutil.copyfile = orig_copyfile
+            flash_mod.subprocess.run = orig_run
+
+
 class FakeFlashFullBoard:
     """Stand-in Board for driving flash_board() end-to-end without
-    hardware and without waiting out the real (multi-second) settle
-    times, which are patched out below."""
+    hardware. Volume mount state is tracked explicitly in a shared dict
+    rather than by counting isdir() calls, so adding an unrelated isdir
+    call anywhere in flash_board can't silently reroute the test down a
+    different branch (Finding 6, fix round 1)."""
 
-    def __init__(self, build_id_after_flash):
+    def __init__(self, build_id_after_flash, mount_state, new_tty):
         self.tty = "/dev/cu.fakeA"
         self.serial = "SERIALX"
         self.role = "A"
         self.build_id = None
         self._build_id_after_flash = build_id_after_flash
+        self._mount_state = mount_state
+        self._new_tty = new_tty
+        self.commands_sent = []
         self.closed = False
         self.opened = False
 
     def command(self, cmd, timeout=2.0):
+        self.commands_sent.append(cmd)
         if cmd == "config":
+            self._mount_state["deskhop"] = True
             return Reply(ok=True)
         return None
 
@@ -705,83 +823,217 @@ class FakeFlashFullBoard:
 class TestFlashBoardVerification(unittest.TestCase):
     """The build-id check at the end is mandatory: without it a silently
     failed flash is indistinguishable from a firmware bug. These tests
-    drive flash_board() with fakes for every I/O boundary (serial
+    drive flash_board() with fakes/mocks for every I/O boundary (serial
     commands, volume presence, file copy, re-enumeration, and the sleeps
-    between them) so the verification logic is exercised without
-    hardware and without the test suite actually pausing for the real
-    3s/5s settle windows."""
+    between them) so the verification logic is exercised without hardware
+    and without the test suite actually pausing for the real 3s/5s settle
+    windows. Per Finding 6 (fix round 1), the patching uses
+    unittest.mock.patch.object (auto-restoring) and volume state is an
+    explicit dict, not a call counter."""
 
-    def setUp(self):
-        self._orig_sleep = flash_mod.time.sleep
-        self._orig_isdir = flash_mod.os.path.isdir
-        self._orig_exists = flash_mod.os.path.exists
-        self._orig_copy = flash_mod.shutil.copy
-        self._orig_run = flash_mod.subprocess.run
-        self._orig_find_boards = flash_mod.find_boards
+    def _mount_state(self):
+        return {"deskhop": False}  # DESKHOP not mounted until 'config' lands
 
-        flash_mod.time.sleep = lambda s: None
-        flash_mod.os.path.exists = lambda p: True
-        flash_mod.shutil.copy = lambda src, dst: None
-        flash_mod.subprocess.run = lambda *a, **k: None
+    def _fake_isdir(self, mount_state):
+        def isdir(path):
+            if path == flash_mod.DESKHOP_VOLUME:
+                return mount_state["deskhop"]
+            return False
+        return isdir
 
-        # Call 1: any_volume() -> DESKHOP mounted (True), short-circuits.
-        # Call 2: volume-selection re-check -> still mounted (True).
-        # Call 3+: post-copy unmount check -> unmounted (False).
-        self._isdir_calls = [0]
+    def test_matching_build_id_succeeds_and_resolves_new_tty(self):
+        """Finding 3 (fix round 1): the tty must be re-resolved from a
+        FRESH find_boards() lookup, not assumed to be unchanged --
+        macOS commonly assigns a new /dev/cu.usbmodemNNNN after
+        re-enumeration. A fake that returned the same tty it started with
+        would let `board.tty = entry["tty"]` be deleted without failing;
+        this one returns a different tty so that deletion is caught."""
+        mount_state = self._mount_state()
+        board = FakeFlashFullBoard(
+            build_id_after_flash="cafef00d", mount_state=mount_state,
+            new_tty="/dev/cu.fakeA2")
 
-        def fake_isdir(path):
-            self._isdir_calls[0] += 1
-            return self._isdir_calls[0] <= 2
+        def fake_copy_uf2(volume, uf2):
+            mount_state["deskhop"] = False  # reboot unmounts it
 
-        flash_mod.os.path.isdir = fake_isdir
-
-    def tearDown(self):
-        flash_mod.time.sleep = self._orig_sleep
-        flash_mod.os.path.isdir = self._orig_isdir
-        flash_mod.os.path.exists = self._orig_exists
-        flash_mod.shutil.copy = self._orig_copy
-        flash_mod.subprocess.run = self._orig_run
-        flash_mod.find_boards = self._orig_find_boards
-
-    def test_matching_build_id_succeeds(self):
-        board = FakeFlashFullBoard(build_id_after_flash="cafef00d")
-        flash_mod.find_boards = lambda: [
-            {"serial": board.serial, "tty": board.tty}]
-
-        flash_mod.flash_board(board, build_id="cafef00d", uf2="/fake/deskhop.uf2")
+        with mock.patch.object(flash_mod.time, "sleep", lambda s: None), \
+             mock.patch.object(flash_mod.os.path, "isdir",
+                                side_effect=self._fake_isdir(mount_state)), \
+             mock.patch.object(flash_mod.os.path, "exists", return_value=True), \
+             mock.patch.object(flash_mod, "_copy_uf2", side_effect=fake_copy_uf2), \
+             mock.patch.object(flash_mod, "find_boards", return_value=[
+                 {"serial": board.serial, "tty": board._new_tty}]):
+            flash_mod.flash_board(board, build_id="cafef00d", uf2="/fake/deskhop.uf2")
 
         self.assertTrue(board.closed)
         self.assertTrue(board.opened)
+        self.assertEqual(board.tty, "/dev/cu.fakeA2")
 
     def test_mismatched_build_id_raises_and_says_flash_did_not_take(self):
-        board = FakeFlashFullBoard(build_id_after_flash="stale-old-id")
-        flash_mod.find_boards = lambda: [
-            {"serial": board.serial, "tty": board.tty}]
+        mount_state = self._mount_state()
+        board = FakeFlashFullBoard(
+            build_id_after_flash="stale-old-id", mount_state=mount_state,
+            new_tty="/dev/cu.fakeA")
 
-        with self.assertRaises(FlashError) as ctx:
-            flash_mod.flash_board(board, build_id="cafef00d", uf2="/fake/deskhop.uf2")
+        def fake_copy_uf2(volume, uf2):
+            mount_state["deskhop"] = False
+
+        with mock.patch.object(flash_mod.time, "sleep", lambda s: None), \
+             mock.patch.object(flash_mod.os.path, "isdir",
+                                side_effect=self._fake_isdir(mount_state)), \
+             mock.patch.object(flash_mod.os.path, "exists", return_value=True), \
+             mock.patch.object(flash_mod, "_copy_uf2", side_effect=fake_copy_uf2), \
+             mock.patch.object(flash_mod, "find_boards", return_value=[
+                 {"serial": board.serial, "tty": board.tty}]):
+            with self.assertRaises(FlashError) as ctx:
+                flash_mod.flash_board(board, build_id="cafef00d", uf2="/fake/deskhop.uf2")
 
         self.assertIn("did not take effect", str(ctx.exception))
 
     def test_board_silent_after_reenumeration_raises(self):
-        board = FakeFlashFullBoard(build_id_after_flash=None)  # identify() -> False
-        flash_mod.find_boards = lambda: [
-            {"serial": board.serial, "tty": board.tty}]
+        mount_state = self._mount_state()
+        board = FakeFlashFullBoard(
+            build_id_after_flash=None, mount_state=mount_state,
+            new_tty="/dev/cu.fakeA")  # identify() -> False
 
-        with self.assertRaises(FlashError) as ctx:
-            flash_mod.flash_board(board, build_id="cafef00d", uf2="/fake/deskhop.uf2")
+        def fake_copy_uf2(volume, uf2):
+            mount_state["deskhop"] = False
+
+        with mock.patch.object(flash_mod.time, "sleep", lambda s: None), \
+             mock.patch.object(flash_mod.os.path, "isdir",
+                                side_effect=self._fake_isdir(mount_state)), \
+             mock.patch.object(flash_mod.os.path, "exists", return_value=True), \
+             mock.patch.object(flash_mod, "_copy_uf2", side_effect=fake_copy_uf2), \
+             mock.patch.object(flash_mod, "find_boards", return_value=[
+                 {"serial": board.serial, "tty": board.tty}]):
+            with self.assertRaises(FlashError) as ctx:
+                flash_mod.flash_board(board, build_id="cafef00d", uf2="/fake/deskhop.uf2")
 
         self.assertIn("whoami", str(ctx.exception))
 
     def test_missing_uf2_raises_before_touching_the_board(self):
-        board = FakeFlashFullBoard(build_id_after_flash="cafef00d")
-        flash_mod.os.path.exists = lambda p: False
+        mount_state = self._mount_state()
+        board = FakeFlashFullBoard(
+            build_id_after_flash="cafef00d", mount_state=mount_state,
+            new_tty="/dev/cu.fakeA")
 
-        with self.assertRaises(FlashError):
-            flash_mod.flash_board(board, build_id="cafef00d", uf2="/nonexistent.uf2")
+        with mock.patch.object(flash_mod.os.path, "exists", return_value=False):
+            with self.assertRaises(FlashError):
+                flash_mod.flash_board(board, build_id="cafef00d", uf2="/nonexistent.uf2")
 
         self.assertFalse(board.closed)  # never got as far as touching the board
+        self.assertEqual(board.commands_sent, [])
 
+    def test_stale_volume_present_before_trigger_refuses_immediately(self):
+        """Finding 1(a) (fix round 1, CRITICAL): if either volume is
+        already mounted before flash_board sends anything -- e.g. board A
+        left /Volumes/DESKHOP mounted from an aborted run -- it must
+        refuse outright rather than let any_volume()-style polling see
+        that stale mount and copy onto the wrong board."""
+        mount_state = {"deskhop": True}  # already mounted, stale
+        board = FakeFlashFullBoard(
+            build_id_after_flash="cafef00d", mount_state=mount_state,
+            new_tty="/dev/cu.fakeA")
 
+        with mock.patch.object(flash_mod.os.path, "exists", return_value=True), \
+             mock.patch.object(flash_mod.os.path, "isdir",
+                                side_effect=self._fake_isdir(mount_state)):
+            with self.assertRaises(FlashError) as ctx:
+                flash_mod.flash_board(board, build_id="cafef00d", uf2="/fake/deskhop.uf2")
+
+        self.assertIn(flash_mod.DESKHOP_VOLUME, str(ctx.exception))
+        # Nothing was ever sent to the board -- refused before triggering.
+        self.assertEqual(board.commands_sent, [])
+        self.assertFalse(board.closed)
+
+    def test_reappeared_predicate_survives_transient_ioreg_failure(self):
+        """Finding 5 (fix round 1): find_boards() shells out to ioreg with
+        check=True; a single transient CalledProcessError while polling
+        for re-enumeration must not abort the whole flash. This is
+        exercised via flash_board's real reappeared() closure (not a
+        hand-rolled copy of its logic), so a call sequence: first call
+        raises, second call succeeds."""
+        mount_state = self._mount_state()
+        board = FakeFlashFullBoard(
+            build_id_after_flash="cafef00d", mount_state=mount_state,
+            new_tty="/dev/cu.fakeA")
+
+        def fake_copy_uf2(volume, uf2):
+            mount_state["deskhop"] = False
+
+        find_boards_calls = {"n": 0}
+
+        def flaky_find_boards():
+            find_boards_calls["n"] += 1
+            if find_boards_calls["n"] == 1:
+                raise subprocess.CalledProcessError(1, ["ioreg"])
+            return [{"serial": board.serial, "tty": board.tty}]
+
+        with mock.patch.object(flash_mod.time, "sleep", lambda s: None), \
+             mock.patch.object(flash_mod.os.path, "isdir",
+                                side_effect=self._fake_isdir(mount_state)), \
+             mock.patch.object(flash_mod.os.path, "exists", return_value=True), \
+             mock.patch.object(flash_mod, "_copy_uf2", side_effect=fake_copy_uf2), \
+             mock.patch.object(flash_mod, "find_boards", side_effect=flaky_find_boards):
+            flash_mod.flash_board(board, build_id="cafef00d", uf2="/fake/deskhop.uf2")
+
+        self.assertGreaterEqual(find_boards_calls["n"], 2)
+
+    def test_reopen_called_process_error_raises_flash_error(self):
+        """Finding 3 (fix round 1): board.open() runs `stty`, which raises
+        subprocess.CalledProcessError -- not an OSError subclass. That
+        must become a FlashError, not propagate raw."""
+        mount_state = self._mount_state()
+        board = FakeFlashFullBoard(
+            build_id_after_flash="cafef00d", mount_state=mount_state,
+            new_tty="/dev/cu.fakeA")
+        board.open = mock.Mock(
+            side_effect=subprocess.CalledProcessError(1, ["stty"]))
+
+        def fake_copy_uf2(volume, uf2):
+            mount_state["deskhop"] = False
+
+        with mock.patch.object(flash_mod.time, "sleep", lambda s: None), \
+             mock.patch.object(flash_mod.os.path, "isdir",
+                                side_effect=self._fake_isdir(mount_state)), \
+             mock.patch.object(flash_mod.os.path, "exists", return_value=True), \
+             mock.patch.object(flash_mod, "_copy_uf2", side_effect=fake_copy_uf2), \
+             mock.patch.object(flash_mod, "find_boards", return_value=[
+                 {"serial": board.serial, "tty": board.tty}]):
+            with self.assertRaises(FlashError):
+                flash_mod.flash_board(board, build_id="cafef00d", uf2="/fake/deskhop.uf2")
+
+    def test_reopen_stopiteration_becomes_flash_error(self):
+        """Finding 3 (fix round 1): if the board vanishes again in the gap
+        between reappeared() polling true and the fresh find_boards() call
+        that resolves its tty, that must be a FlashError naming the
+        serial, not a bare StopIteration."""
+        mount_state = self._mount_state()
+        board = FakeFlashFullBoard(
+            build_id_after_flash="cafef00d", mount_state=mount_state,
+            new_tty="/dev/cu.fakeA")
+
+        def fake_copy_uf2(volume, uf2):
+            mount_state["deskhop"] = False
+
+        find_boards_calls = {"n": 0}
+
+        def find_boards_then_vanish():
+            find_boards_calls["n"] += 1
+            if find_boards_calls["n"] <= 1:
+                return [{"serial": board.serial, "tty": board.tty}]
+            return []  # gone by the time the tty is re-resolved
+
+        with mock.patch.object(flash_mod.time, "sleep", lambda s: None), \
+             mock.patch.object(flash_mod.os.path, "isdir",
+                                side_effect=self._fake_isdir(mount_state)), \
+             mock.patch.object(flash_mod.os.path, "exists", return_value=True), \
+             mock.patch.object(flash_mod, "_copy_uf2", side_effect=fake_copy_uf2), \
+             mock.patch.object(flash_mod, "find_boards",
+                                side_effect=find_boards_then_vanish):
+            with self.assertRaises(FlashError) as ctx:
+                flash_mod.flash_board(board, build_id="cafef00d", uf2="/fake/deskhop.uf2")
+
+        self.assertIn(board.serial, str(ctx.exception))
 if __name__ == "__main__":
     unittest.main()
