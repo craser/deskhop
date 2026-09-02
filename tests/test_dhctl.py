@@ -1460,5 +1460,54 @@ class TestCapture(unittest.TestCase):
         self.assertIsNotNone(result.error)
 
 
+class TestCaptureResultIsComplete(unittest.TestCase):
+    """Finding (review round 2): `.lost = None` on a dead stream was an
+    improvement over the stale-0 bug, but None is falsy in Python exactly
+    like 0 -- so `if result.lost:` (the obvious, and previously the ONLY,
+    completeness check) reads a dead stream the same as a clean capture.
+    `is_complete()` is the one supported way to ask "can I trust this
+    capture", and must be False for anything but the single clean
+    combination."""
+
+    def test_clean_capture_is_complete(self):
+        r = CaptureResult(path="/tmp/x.log", lost=0, error=None)
+        self.assertTrue(r.is_complete())
+
+    def test_lost_bytes_is_not_complete(self):
+        r = CaptureResult(path="/tmp/x.log", lost=42, error=None)
+        self.assertFalse(r.is_complete())
+
+    def test_dead_stream_is_not_complete(self):
+        r = CaptureResult(path="/tmp/x.log", lost=None, error=OSError("boom"))
+        self.assertFalse(r.is_complete())
+
+    def test_both_error_and_lost_set_is_not_complete(self):
+        """Belt-and-braces: even if a future code path somehow leaves a
+        nonzero .lost alongside a set .error, that must still read as
+        incomplete, not accidentally True via some other combination."""
+        r = CaptureResult(path="/tmp/x.log", lost=7, error=OSError("boom"))
+        self.assertFalse(r.is_complete())
+
+    def test_bool_of_lost_alone_cannot_distinguish_clean_from_dead(self):
+        """Documents the exact trap this predicate exists to close: a
+        clean capture and a dead stream are BOTH falsy under `bool(.lost)`
+        alone (0 and None are both falsy), so that check can never tell
+        them apart -- but is_complete() can. If a future change makes
+        is_complete() collapse back to `bool(result.lost)`, this test
+        must fail."""
+        clean = CaptureResult(path="/tmp/x.log", lost=0, error=None)
+        dead = CaptureResult(path="/tmp/x.log", lost=None, error=OSError("boom"))
+
+        # The trap: both are falsy, so this naive check cannot tell them
+        # apart.
+        self.assertEqual(bool(clean.lost), bool(dead.lost))
+        self.assertFalse(bool(clean.lost))
+        self.assertFalse(bool(dead.lost))
+
+        # The fix: is_complete() tells them apart correctly.
+        self.assertTrue(clean.is_complete())
+        self.assertFalse(dead.is_complete())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -160,17 +160,31 @@ class CaptureResult(object):
     e.g. the board vanished mid-capture, or the log file couldn't be
     written -- `error` holds that exception and `lost` is set to None
     (unknown, not zero) rather than whatever partial count had
-    accumulated before the failure. A caller must be able to tell "0 bytes
-    lost, clean capture" apart from "stream died, no idea what was lost or
-    missed" -- a truncated capture that LOOKS clean is worse than one that
-    is visibly incomplete, because a stale mask (Lesson 1) at least leaves
-    evidence, and this must not silently do worse than that.
+    accumulated before the failure.
+
+    DO NOT check `.lost` alone to decide whether a capture is trustworthy.
+    `None` is falsy exactly like `0`, so `if result.lost:` reads a dead
+    stream (lost=None) the same as a clean one (lost=0) -- the one
+    combination a caller must never confuse. Call `is_complete()` instead;
+    it is the one supported way to ask "can I trust this capture", and it
+    is False for anything other than error=None and lost==0.
     """
 
     def __init__(self, path, lost=0, error=None):
         self.path = path
         self.lost = lost
         self.error = error
+
+    def is_complete(self):
+        """True only if nothing went wrong and nothing was dropped.
+
+        This is deliberately the one check a caller needs: `error is None`
+        (the recording thread ran to completion) AND `lost == 0` (the
+        firmware's log ring never overflowed). Anything else -- an
+        exception, an unknown lost count, or a nonzero lost count -- is
+        untrustworthy and this returns False.
+        """
+        return self.error is None and self.lost == 0
 
     def __repr__(self):
         return "CaptureResult(path=%r, lost=%r, error=%r)" % (
