@@ -529,5 +529,16 @@ class TestDiscoverErrorHandling(unittest.TestCase):
         self.assertEqual(closed, ["/dev/cu.one"])
 
 
+from dhctl_lib.build import format_build_id
+
+
+class TestBuildId(unittest.TestCase):
+    def test_clean_tree(self):
+        self.assertEqual(format_build_id("abc1234", dirty=False), "abc1234")
+
+    def test_dirty_tree_is_marked(self):
+        self.assertEqual(format_build_id("abc1234", dirty=True), "abc1234-dirty")
+
+
 if __name__ == "__main__":
     unittest.main()
