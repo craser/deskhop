@@ -37,7 +37,8 @@ def build_parser():
     p = argparse.ArgumentParser(prog="dhctl", description="DeskHop development loop")
     sub = p.add_subparsers(dest="subcommand", required=True)
 
-    sub.add_parser("doctor", help="check the development environment")
+    sub.add_parser("doctor", help="check the development environment "
+                   "(exits 0 only when the loop can actually run)")
 
     b = sub.add_parser("build", help="build firmware")
     b.add_argument("--release", action="store_true",
@@ -79,6 +80,21 @@ def _close_all(boards):
         b.close()
 
 
+def _validate_duration(duration):
+    """Rejects a non-positive --duration before any hardware is touched.
+
+    Fix round 1, Finding 1: capture(..., duration<=0, ...) returns almost
+    immediately after settle/drain with an empty log file and
+    is_complete() == True -- a scripted caller sees a normal "A -> <path>"
+    line and exit 0 for what is actually nonsense input. Returns an error
+    string (None if `duration` is fine) so callers can report it exactly
+    like the existing --cat validation: print to stderr and exit 2.
+    """
+    if duration <= 0:
+        return ("Invalid --duration %r: must be greater than 0." % (duration,))
+    return None
+
+
 def _report_capture_results(results):
     """Prints one line per board and returns True only if every capture is
     complete. A capture with lost bytes or a dead stream (see
@@ -97,6 +113,20 @@ def _report_capture_results(results):
 
 
 def cmd_doctor(args):
+    """Checks whether the development loop can actually run right now.
+
+    Exit contract (Fix round 1, Finding 2): `doctor` exits 0 ONLY when the
+    environment is fully ready to run the loop -- Docker available,
+    discovery succeeding, both boards present, boards on matching builds,
+    and no other process (e.g. a stale `screen` session) holding a board's
+    tty. Every one of those is something a person must act on before the
+    loop will work, so every one of them sets `ok = False` and therefore a
+    nonzero exit code; a WARN that did not affect the exit code would be
+    worse than no preflight check at all, since it would let `flash`/
+    `session` be run against an environment doctor already knew was
+    broken. Only genuinely informational lines (e.g. per-board detail once
+    everything else already checked out) are exempt.
+    """
     ok = True
 
     if shutil.which("docker-compose") is None:
@@ -113,6 +143,7 @@ def cmd_doctor(args):
         print("WARN  a screen session appears to hold a board's tty:")
         print(stale.strip())
         print("      release it with: screen -X -S <id> quit")
+        ok = False
 
     try:
         boards = discover()
@@ -139,7 +170,9 @@ def cmd_doctor(args):
             ok = False
 
         if len(boards) < 2:
-            print("WARN  only board(s) %s found" % ", ".join(sorted(boards)))
+            print("WARN  only board(s) %s found; the loop needs both A and B"
+                  % ", ".join(sorted(boards)))
+            ok = False
 
         return 0 if ok else 1
     finally:
@@ -222,6 +255,11 @@ def cmd_log(args):
         print(str(exc), file=sys.stderr)
         return 2
 
+    duration_error = _validate_duration(args.duration)
+    if duration_error is not None:
+        print(duration_error, file=sys.stderr)
+        return 2
+
     try:
         boards = require(_roles(args.board))
     except DiscoveryError as exc:
@@ -266,15 +304,24 @@ def cmd_cmd(args):
 
 
 def cmd_session(args):
-    rc = cmd_flash(argparse.Namespace(board="both", skip_build=False))
-    if rc != 0:
-        return rc
-
+    # Validate all CLI input -- categories AND duration -- before touching
+    # any hardware, including before the flash that follows. Nonsense
+    # input should never cost a person a flash cycle and a wait just to
+    # fail afterward on something argument parsing already knew was wrong.
     try:
         categories = logcap.parse_categories(args.cat)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+
+    duration_error = _validate_duration(args.duration)
+    if duration_error is not None:
+        print(duration_error, file=sys.stderr)
+        return 2
+
+    rc = cmd_flash(argparse.Namespace(board="both", skip_build=False))
+    if rc != 0:
+        return rc
 
     try:
         boards = require(["A", "B"])

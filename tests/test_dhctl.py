@@ -1824,5 +1824,171 @@ class TestUf2PathIsDebugBuildDir(unittest.TestCase):
         self.assertNotIn(os.sep + "build" + os.sep, commands_mod.buildmod.UF2_PATH)
 
 
+class TestDurationValidation(unittest.TestCase):
+    """Fix round 1, Finding 1: capture(..., duration<=0, ...) returns
+    almost immediately (just settle + drain) with an empty file and
+    is_complete() == True, so a nonsense --duration used to print a
+    normal "A -> <path>" line and exit 0. Both cmd_log and cmd_session
+    must reject a non-positive --duration up front -- matching the
+    existing --cat validation's behaviour of stderr + exit 2 -- and must
+    do so before any hardware is touched (require()/discover()/flash()
+    must never be reached)."""
+
+    def _must_not_be_called(self, *args, **kwargs):
+        raise AssertionError(
+            "hardware/board access must not happen once --duration is "
+            "rejected")
+
+    def test_cmd_log_rejects_zero_duration(self):
+        with mock.patch.object(commands_mod, "require",
+                                side_effect=self._must_not_be_called):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = commands_mod.cmd_log(argparse.Namespace(
+                    board="A", cat="", duration=0.0, name="t", echo=False))
+        self.assertEqual(rc, 2)
+        self.assertIn("--duration", err.getvalue())
+
+    def test_cmd_log_rejects_negative_duration(self):
+        with mock.patch.object(commands_mod, "require",
+                                side_effect=self._must_not_be_called):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = commands_mod.cmd_log(argparse.Namespace(
+                    board="B", cat="usb", duration=-5.0, name="t",
+                    echo=False))
+        self.assertEqual(rc, 2)
+        self.assertIn("--duration", err.getvalue())
+
+    def test_cmd_log_accepts_positive_duration(self):
+        """Sanity check: the new validation must not reject legitimate
+        input."""
+        a = _FakeCommandsBoard("A")
+        result = CaptureResult(path="/tmp/board-a.log", lost=0, error=None)
+        with mock.patch.object(commands_mod, "require",
+                                return_value={"A": a}), \
+             mock.patch.object(commands_mod.logcap, "session_dir",
+                                return_value="/tmp/fake-session"), \
+             mock.patch.object(commands_mod.logcap, "capture",
+                                return_value={"A": result}):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = commands_mod.cmd_log(argparse.Namespace(
+                    board="A", cat="", duration=10.0, name="t", echo=False))
+        self.assertEqual(rc, 0)
+
+    def test_cmd_session_rejects_negative_duration_before_flashing(self):
+        """The rejection must happen before cmd_flash() -- and therefore
+        before flash_board() -- is ever called, so nonsense input never
+        costs a person a real flash cycle."""
+        with mock.patch.object(commands_mod, "cmd_flash",
+                                side_effect=self._must_not_be_called), \
+             mock.patch.object(commands_mod, "require",
+                                side_effect=self._must_not_be_called):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = commands_mod.cmd_session(argparse.Namespace(
+                    name="t", cat="usb,state", duration=-1.0))
+        self.assertEqual(rc, 2)
+        self.assertIn("--duration", err.getvalue())
+
+    def test_cmd_session_rejects_zero_duration_before_flashing(self):
+        with mock.patch.object(commands_mod, "cmd_flash",
+                                side_effect=self._must_not_be_called), \
+             mock.patch.object(commands_mod, "require",
+                                side_effect=self._must_not_be_called):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = commands_mod.cmd_session(argparse.Namespace(
+                    name="t", cat="usb,state", duration=0.0))
+        self.assertEqual(rc, 2)
+        self.assertIn("--duration", err.getvalue())
+
+
+class TestDoctorExitContract(unittest.TestCase):
+    """Fix round 1, Finding 2 (the coordinator's own defect, inherited
+    from the plan's reference code): doctor exits 0 ONLY when the
+    environment is fully ready to run the loop. A WARN that does not
+    affect the exit code is worse than no check at all -- it would let
+    `flash`/`session` be attempted against an environment doctor already
+    knew was broken. Covers: all-clear -> 0; a missing board -> nonzero;
+    a build mismatch -> nonzero; a held tty (stale screen session) ->
+    nonzero."""
+
+    def test_all_clear_exits_zero(self):
+        a = _FakeCommandsBoard("A", build_id="same")
+        b = _FakeCommandsBoard("B", build_id="same")
+        with mock.patch.object(commands_mod.shutil, "which",
+                                return_value="/usr/bin/docker-compose"), \
+             mock.patch.object(commands_mod.subprocess, "run",
+                                return_value=mock.Mock(returncode=0, stdout="")), \
+             mock.patch.object(commands_mod, "discover",
+                                return_value={"A": a, "B": b}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = commands_mod.cmd_doctor(argparse.Namespace())
+        self.assertEqual(rc, 0)
+        self.assertTrue(a.closed)
+        self.assertTrue(b.closed)
+
+    def test_missing_board_exits_nonzero(self):
+        """Only board A responds; the loop needs both. This must not be
+        a silent-exit-0 WARN."""
+        a = _FakeCommandsBoard("A", build_id="same")
+        with mock.patch.object(commands_mod.shutil, "which",
+                                return_value="/usr/bin/docker-compose"), \
+             mock.patch.object(commands_mod.subprocess, "run",
+                                return_value=mock.Mock(returncode=0, stdout="")), \
+             mock.patch.object(commands_mod, "discover",
+                                return_value={"A": a}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = commands_mod.cmd_doctor(argparse.Namespace())
+        self.assertNotEqual(rc, 0)
+        self.assertIn("only board(s)", out.getvalue())
+        self.assertTrue(a.closed)
+
+    def test_build_mismatch_exits_nonzero(self):
+        a = _FakeCommandsBoard("A", build_id="aaa111")
+        b = _FakeCommandsBoard("B", build_id="bbb222-dirty")
+        with mock.patch.object(commands_mod.shutil, "which",
+                                return_value="/usr/bin/docker-compose"), \
+             mock.patch.object(commands_mod.subprocess, "run",
+                                return_value=mock.Mock(returncode=0, stdout="")), \
+             mock.patch.object(commands_mod, "discover",
+                                return_value={"A": a, "B": b}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = commands_mod.cmd_doctor(argparse.Namespace())
+        self.assertNotEqual(rc, 0)
+        self.assertIn("different builds", out.getvalue())
+
+    def test_held_tty_exits_nonzero_even_with_two_matching_boards(self):
+        """A stale `screen` session holding a board's tty means the loop
+        cannot actually flash, even though both boards otherwise look
+        healthy and matched -- this must not be exit-0."""
+        a = _FakeCommandsBoard("A", build_id="same")
+        b = _FakeCommandsBoard("B", build_id="same")
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:1] == ["screen"]:
+                return mock.Mock(
+                    returncode=0,
+                    stdout="There is a screen on:\n\t1234.pts (Attached)\n"
+                           "/dev/cu.usbmodem1104\n1 Socket in /var/...\n")
+            return mock.Mock(returncode=0, stdout="")
+
+        with mock.patch.object(commands_mod.shutil, "which",
+                                return_value="/usr/bin/docker-compose"), \
+             mock.patch.object(commands_mod.subprocess, "run",
+                                side_effect=fake_run), \
+             mock.patch.object(commands_mod, "discover",
+                                return_value={"A": a, "B": b}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = commands_mod.cmd_doctor(argparse.Namespace())
+        self.assertNotEqual(rc, 0)
+        self.assertIn("screen session", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
