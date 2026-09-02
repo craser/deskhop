@@ -100,59 +100,22 @@ _Note_ - This is not an actual generic USB drive, you can't use it to copy files
 
 ## Development Workflow (Debug Mode)
 
-For faster development cycles with real-time debug logging:
-
-### Prerequisites
-- Docker and docker-compose installed
-- DeskHop connected via USB
+For faster development cycles with real-time debug logging, use
+`./scripts/dhctl`. It builds, flashes, and captures diagnostic logs
+non-interactively — no keypress or serial console required after the
+one-time bootstrap described in [docs/dev-loop.md](docs/dev-loop.md).
 
 ### Quick Start
 
-1. **Build and flash debug firmware:**
-   ```bash
-   ./scripts/flash-debug.sh
-   ```
-
-2. **When prompted, press config mode hotkey:**
-   ```
-   Left Ctrl + Right Shift + C + O
-   ```
-
-3. **Watch debug logs in real-time:**
-   - USB device events (mount/unmount, enumeration)
-   - HID reports (raw bytes and parsed values)
-   - State changes (output switching, config mode)
-   - Mouse movements and edge detection
-
-4. **Exit serial console:**
-   ```
-   Ctrl+A then K
-   ```
-
-### Manual Steps
-
-If you want to build and flash separately:
-
 ```bash
-# Build debug firmware
-./scripts/build-debug.sh
-
-# Flash manually (enter config mode first)
-cp build_debug/deskhop.uf2 /Volumes/DESKHOP/
-
-# Connect to serial
-screen /dev/cu.usbmodem* 115200
+./scripts/dhctl doctor
+./scripts/dhctl flash --board both
+./scripts/dhctl session my-test --cat usb,desc,parse
 ```
 
-### Debug Output Example
-
-```
-[1234] USB: Device mounted addr=6 proto=KEYBOARD
-[1235] HID: Report[6] len=8: 00 00 04 00 00 00 00 00
-[1236] HID: Device addr=6 assigned device_idx=0 proto=KBD
-[2100] STATE: Output switched to B
-[2150] HID: Mouse: dx=5 dy=-3 buttons=0x00
-```
+See [docs/dev-loop.md](docs/dev-loop.md) for the full development loop,
+including the diagnostic chain used to debug an unsupported device and
+the recovery ladder for a board that won't respond.
 
 ## Misc features
 

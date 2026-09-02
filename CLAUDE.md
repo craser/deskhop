@@ -6,19 +6,24 @@
 
 ### Quick Reference
 
-**For standard builds:**
-- Use: `docker-compose -f misc/docker.yml run --rm build_container`
+**All development goes through `./scripts/dhctl`.** See
+[docs/dev-loop.md](docs/dev-loop.md) for the full loop.
 
-**For debug builds with automated flashing:**
-- Use: `./scripts/flash-debug.sh`
-- Follow the README.md "Development Workflow (Debug Mode)" section
-- This provides automated building, flashing, and real-time debug logging
+- Environment check: `./scripts/dhctl doctor`
+- Build and flash both boards: `./scripts/dhctl flash --board both`
+- Capture a test session: `./scripts/dhctl session <name> --cat usb,desc,parse`
+- One-shot query: `./scripts/dhctl cmd A devices`
+
+`dhctl` is never interactive. Never invoke `screen`; it holds the tty and
+blocks `dhctl` from opening the port.
+
+**Production builds:** `docker-compose -f misc/docker.yml run --rm build_container`
 
 ### Additional Documentation
 
-- **Complete development workflow:** See [README.md](README.md) - "Development Workflow (Debug Mode)" section
+- **Development loop:** See [docs/dev-loop.md](docs/dev-loop.md)
 - **Script details:** See [scripts/README.md](scripts/README.md)
-- **Debug troubleshooting:** See [docs/debug-quick-reference.md](docs/debug-quick-reference.md)
+- **Debug quick reference:** See [docs/debug-quick-reference.md](docs/debug-quick-reference.md)
 
 ## Building
 
@@ -26,5 +31,4 @@
   - ALWAYS use the `docker-compose -f misc/docker.yml run --rm build_container` command for production builds.
 
 **Debug builds:**
-  - Use `./scripts/build-debug.sh` for debug builds with logging enabled.
-  - Or use `./scripts/flash-debug.sh` for complete build + flash + serial console automation.
+  - Use `./scripts/dhctl flash --board both` (or `dhctl session` to also capture logs). See [docs/dev-loop.md](docs/dev-loop.md).
