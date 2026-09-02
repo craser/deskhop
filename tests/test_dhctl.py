@@ -142,5 +142,57 @@ class TestReplyCollector(unittest.TestCase):
         self.assertEqual(c.logs, ["[12] log line", "role=B", "plain text after error"])
 
 
+from dhctl_lib.platform_mac import parse_ioreg
+
+# Trimmed from real `ioreg -l -w 0` output on the development Mac with both
+# boards attached. Indentation and the '| ' gutter are reproduced exactly,
+# because the parser depends on tree depth.
+IOREG_FIXTURE = '''
+  | |   | +-o DeskHop Switch@01100000  <class IOUSBHostDevice, id 0x1104e44f7, registered, matched, active, busy 0 (269 ms), retain 40>
+  | |   | |   "USB Serial Number" = "E6636825933CA036"
+  | |   | |   "idVendor" = 11914
+  | |   | |   "idProduct" = 4220
+  | |   | |   +-o IOSerialBSDClient  <class IOSerialBSDClient, id 0x1104e4501, registered, matched, active, busy 0, retain 6>
+  | |   | |   |   "IOCalloutDevice" = "/dev/cu.usbmodem1104"
+  | |   | +-o DeskHop Switch@03100000  <class IOUSBHostDevice, id 0x1104e44b7, registered, matched, active, busy 0 (274 ms), retain 40>
+  | |   | |   "USB Serial Number" = "E6636825933D5032"
+  | |   | |   "idVendor" = 11914
+  | |   | |   "idProduct" = 4220
+  | |   | |   +-o IOSerialBSDClient  <class IOSerialBSDClient, id 0x1104e44c1, registered, matched, active, busy 0, retain 6>
+  | |   | |   |   "IOCalloutDevice" = "/dev/cu.usbmodem3104"
+  | |   +-o USB2 Hub@02100000  <class IOUSBHostDevice, id 0x1104e4400, registered, matched, active, busy 0, retain 40>
+  | |   |   "USB Serial Number" = "7423J07"
+  | |   |   +-o IOSerialBSDClient  <class IOSerialBSDClient, id 0x1104e4402, registered, matched, active, busy 0, retain 6>
+  | |   |   |   "IOCalloutDevice" = "/dev/cu.NOT-A-DESKHOP"
+'''
+
+
+class TestParseIoreg(unittest.TestCase):
+    def test_finds_both_boards(self):
+        boards = parse_ioreg(IOREG_FIXTURE)
+        self.assertEqual(len(boards), 2)
+
+    def test_pairs_serial_with_tty(self):
+        boards = {b["serial"]: b["tty"] for b in parse_ioreg(IOREG_FIXTURE)}
+        self.assertEqual(boards["E6636825933CA036"], "/dev/cu.usbmodem1104")
+        self.assertEqual(boards["E6636825933D5032"], "/dev/cu.usbmodem3104")
+
+    def test_ignores_non_deskhop_serial_devices(self):
+        ttys = [b["tty"] for b in parse_ioreg(IOREG_FIXTURE)]
+        self.assertNotIn("/dev/cu.NOT-A-DESKHOP", ttys)
+
+    def test_empty_input(self):
+        self.assertEqual(parse_ioreg(""), [])
+
+    def test_board_without_tty_is_skipped(self):
+        """A board in config mode may enumerate before its CDC appears."""
+        text = (
+            '  | +-o DeskHop Switch@01100000  <class IOUSBHostDevice, id 0x1, '
+            'registered, matched, active, busy 0, retain 40>\n'
+            '  | |   "USB Serial Number" = "AAAA"\n'
+        )
+        self.assertEqual(parse_ioreg(text), [])
+
+
 if __name__ == "__main__":
     unittest.main()
