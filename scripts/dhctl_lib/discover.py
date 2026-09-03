@@ -99,39 +99,68 @@ def discover(timeout=2.0):
     return BoardMap(found, busy=busy)
 
 
-def attribute_busy(missing_roles, busy_ttys):
-    """Pairs each role in `missing_roles` with a busy tty if one is left to
-    attribute it to, consuming `busy_ttys` in order.
+def describe_busy(missing_roles, busy_ttys):
+    """Returns a factual, hedged note about busy ttys for a DiscoveryError
+    message, or "" if `busy_ttys` is empty.
 
-    A busy tty cannot be asked whoami (that's the whole problem), so its
-    role can never be known for certain. In this tool's fixed two-board
-    topology, though, that certainty isn't needed: `missing_roles` is
-    already exactly "the roles discover() did NOT identify", so any busy
-    tty on the bus can only belong to one of them. Pairing them off in a
-    stable order is enough to turn "board B didn't respond" into "board B
-    is busy" whenever there's a busy candidate to justify saying so, without
-    ever claiming more certainty than that.
+    Finding N2-b (reviewer catch): a previous version of this tool paired
+    each missing role with a busy tty purely by list position -- e.g. the
+    first missing role got the first busy tty, whichever those happened to
+    be. That produced confidently WRONG statements the instant more than
+    one thing was wrong at once: a board that was simply unplugged got
+    reported as "busy", wearing some other, unrelated board's tty as if it
+    were its own.
 
-    Returns a list of (role, tty_or_None) for every role in
-    `missing_roles`, in the same order; `tty_or_None` is None once
-    `busy_ttys` runs out, meaning that role is genuinely unaccounted for
-    (absent, still enumerating, etc.) rather than known to be busy.
+    The reason that pairing can never be made correct rather than just
+    "less wrong": a busy tty is, by definition, one Board.open() could not
+    open -- so it was never asked whoami, so its role is genuinely unknown
+    from anything discover() has to work with. There is no version of
+    "pair them up more carefully" that fixes this; the honest answer is to
+    stop guessing. (An exception: if a caller ever has an independently
+    established serial-to-role mapping -- e.g. from a board it identified
+    earlier in this same process -- attributing a busy tty by matching
+    that Board's known serial would be a real correlation, not a guess.
+    Nothing in this codebase has such a mapping today, since a busy tty is
+    never opened and so its serial is never confirmed to be the one a
+    caller might already know about; this function does not attempt it,
+    and if that ever changes, it should happen at the call site, visibly,
+    not by silently resuming positional pairing here.)
+
+    So: this only ever states the two things that ARE known -- how many
+    ttys are locked and which paths they're at -- plus an honestly hedged
+    "might be one of the boards this caller is asking about", never a
+    specific claim about which missing role (if any) a given tty belongs
+    to.
     """
-    busy = list(busy_ttys)
-    out = []
-    for role in missing_roles:
-        out.append((role, busy.pop(0) if busy else None))
-    return out
+    if not busy_ttys:
+        return ""
+    base = ("%d tty(s) are in use by another dhctl process: %s."
+             % (len(busy_ttys), ", ".join(sorted(busy_ttys))))
+    if not missing_roles:
+        # Nothing this caller asked about is actually missing -- a busy
+        # tty here is unrelated to any role being reported on, so there is
+        # nothing to hedge about; state the fact and stop there.
+        return base
+    return (
+        base +
+        " One of them may be board(s) %s -- a locked tty cannot be asked "
+        "whoami, so which one (if any) cannot be confirmed without "
+        "opening it." % ", ".join(missing_roles))
 
 
 def require(roles, timeout=2.0):
     """Like discover(), but raises if any REQUESTED role is missing.
 
-    A role missing because its board is busy (locked by another dhctl
-    process) is reported as such, distinctly from one that never answered
-    at all -- see attribute_busy(). Critically, a board busy for some
-    OTHER, unrequested role must never fail this call: only roles actually
-    named in `roles` are even considered.
+    A role that discover() could not identify is reported as simply not
+    responding -- never as "busy", even if some tty happens to be locked
+    by another process, since which (if any) requested role that locked
+    tty belongs to cannot be known (see describe_busy()). When one or more
+    ttys ARE locked, that fact is added as a separate, honestly hedged
+    note, not folded into a false certainty about any one role.
+
+    Critically, a board busy for some OTHER, unrequested role must never
+    fail this call: only roles actually named in `roles` are even
+    considered.
 
     Only the requested roles are returned, and every other board discover()
     happened to identify along the way is closed immediately rather than
@@ -144,31 +173,22 @@ def require(roles, timeout=2.0):
     missing = [r for r in roles if r not in boards]
 
     if missing:
-        busy = getattr(boards, "busy", [])
-        attributed = attribute_busy(missing, busy)
+        parts = [
+            "board(s) %s did not respond. Found: %s. "
+            "Most likely the board is still enumerating -- wait a moment "
+            "and retry. If it persists, check that the running firmware "
+            "is a DH_DEBUG build: the control channel this depends on is "
+            "compiled out of release builds."
+            % (", ".join(missing), sorted(boards) or "none")
+        ]
 
-        parts = []
-        still_absent = []
-        for role, tty in attributed:
-            if tty is not None:
-                parts.append(
-                    "board %s is in use by another dhctl process (tty %s)"
-                    % (role, tty))
-            else:
-                still_absent.append(role)
-
-        if still_absent:
-            parts.append(
-                "board(s) %s did not respond. Found: %s. "
-                "Most likely the board is still enumerating -- wait a "
-                "moment and retry. If it persists, check that the running "
-                "firmware is a DH_DEBUG build: the control channel this "
-                "depends on is compiled out of release builds."
-                % (", ".join(still_absent), sorted(boards) or "none"))
+        note = describe_busy(missing, getattr(boards, "busy", []))
+        if note:
+            parts.append(note)
 
         for board in boards.values():
             board.close()
-        raise DiscoveryError("; ".join(parts))
+        raise DiscoveryError(" ".join(parts))
 
     result = {r: boards[r] for r in roles}
     for r, b in boards.items():

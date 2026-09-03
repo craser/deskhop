@@ -32,7 +32,7 @@ from . import build as buildmod
 from . import flash as flashmod
 from . import logcap
 from .board import StreamEnded
-from .discover import DiscoveryError, attribute_busy, discover, require
+from .discover import DiscoveryError, describe_busy, discover, require
 
 
 def build_parser():
@@ -193,20 +193,16 @@ def cmd_doctor(args):
         return 1
 
     try:
-        # A role discover() never got to identify is either busy (present,
-        # but locked open by another dhctl process) or genuinely absent
-        # (unplugged, still enumerating, etc.) -- attribute_busy() is what
-        # tells those two apart, as far as this fixed two-board topology
-        # allows (Finding N2). "board B is busy" and "board B is absent"
-        # are different problems with different fixes, so they must not
-        # collapse into one warning.
+        # Finding N2-b (reviewer catch): a role discover() couldn't
+        # identify must be reported as simply not found -- never as
+        # "busy" -- since a locked tty was never opened, so which (if
+        # any) missing role it belongs to is genuinely unknown (see
+        # describe_busy()). A busy tty is still worth surfacing, just as
+        # its own factual, hedged fact, not attributed to a specific role.
         busy = getattr(boards, "busy", [])
         missing = [r for r in ("A", "B") if r not in boards]
-        attributed = attribute_busy(missing, busy)
-        busy_by_role = {role: tty for role, tty in attributed if tty is not None}
-        still_missing = sorted(role for role, tty in attributed if tty is None)
 
-        if not boards and not busy_by_role:
+        if not boards and not busy:
             print("FAIL  no boards answered whoami")
             print("      Most likely they're still enumerating -- wait a")
             print("      moment and retry. If it persists, check that the")
@@ -219,9 +215,8 @@ def cmd_doctor(args):
             print("ok    board %s  tty=%s  serial=%s  build=%s"
                   % (role, b.tty, b.serial, b.build_id))
 
-        for role in sorted(busy_by_role):
-            print("BUSY  board %s is in use by another dhctl process; "
-                  "tty=%s" % (role, busy_by_role[role]))
+        if busy:
+            print("BUSY  %s" % describe_busy(missing, busy))
             ok = False
 
         if boards:
@@ -231,7 +226,7 @@ def cmd_doctor(args):
                 print("      mismatched boards produce confusing behavior; flash both")
                 ok = False
 
-        if still_missing:
+        if missing:
             print("WARN  only board(s) %s found; the loop needs both A and B"
                   % (", ".join(sorted(boards)) or "none"))
             ok = False
@@ -266,15 +261,14 @@ def cmd_boards(args):
 
     try:
         # See cmd_doctor's matching comment: a role discover() couldn't
-        # identify is either busy (locked by another dhctl process) or
-        # genuinely absent, and those need to be reported as the distinct
-        # states they are (Finding N2).
+        # identify must be reported as simply not found, never "busy" --
+        # which (if any) missing role a locked tty belongs to is genuinely
+        # unknown (Finding N2-b; see discover.describe_busy()). A busy
+        # tty is still surfaced, just as its own fact, not tied to a role.
         busy = getattr(boards, "busy", [])
         missing = [r for r in ("A", "B") if r not in boards]
-        busy_by_role = {role: tty for role, tty in attribute_busy(missing, busy)
-                         if tty is not None}
 
-        if not boards and not busy_by_role:
+        if not boards and not busy:
             print("No boards found.")
             return 1
 
@@ -283,9 +277,8 @@ def cmd_boards(args):
             print("%s  tty=%s  serial=%s  version=%s  build=%s"
                   % (role, b.tty, b.serial, b.version, b.build_id))
 
-        for role in sorted(busy_by_role):
-            print("%s  BUSY (in use by another dhctl process)  tty=%s"
-                  % (role, busy_by_role[role]))
+        if busy:
+            print("BUSY  %s" % describe_busy(missing, busy))
 
         return 0 if boards else 1
     finally:

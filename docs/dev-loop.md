@@ -53,12 +53,21 @@ a firmware defect. `dhctl` refuses to start a second capture against a board
 already in use; a person driving `cat` or `screen` by hand is not protected
 and will get corrupted output with no error.
 
-This is enforced per board, not tool-wide: a command aimed at a board that's
-already locked by another `dhctl` invocation is refused (reported as that
-board being busy, distinct from it being absent), but every other command
-against the *other* board keeps working normally. Running `dhctl session` in
-one shell and `dhctl cmd <the other board> ...` in another at the same time
-is an intended, supported workflow, not a race.
+This is enforced per board, not tool-wide: a command aimed at a board
+whose tty is already locked by another `dhctl` invocation is refused, but
+every other command against the *other* board keeps working normally.
+Running `dhctl session` in one shell and `dhctl cmd <the other board> ...`
+in another at the same time is an intended, supported workflow, not a
+race.
+
+The refusal message is honest about what it can and can't confirm: it
+reports the requested board as not found, and separately notes that some
+tty is locked by another process and might be the board in question — but
+never asserts that it IS, because a locked tty can't be opened to ask it
+`whoami`, so its identity genuinely can't be confirmed from here. Don't
+read "not found" as necessarily "unplugged" while another `dhctl`
+invocation is running; check what else is active before assuming the
+board itself is the problem.
 
 If a capture's log contains `LOST: <n> bytes`, the firmware's ring buffer
 overflowed and the capture is incomplete — most likely during a large

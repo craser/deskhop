@@ -854,10 +854,13 @@ class TestRequireBusyBoardHandling(unittest.TestCase):
 
     def test_requested_role_busy_fails_naming_the_correct_board(self):
         """Board A is fine; board B is busy. Requesting B must fail, and
-        the message must name B -- not A, which is what the pre-fix
+        the message must talk about B -- not A, which is what the pre-fix
         abort-on-first-busy-candidate bug used to misreport (it died on
         whichever tty it happened to open first, regardless of what was
-        actually requested)."""
+        actually requested). Finding N2-b: it must hedge, not assert --
+        "board B is in use" would be exactly the overclaiming the reviewer
+        caught, since B's busy tty was never opened and so was never
+        actually confirmed to BE board B."""
         self._install_fakes({
             "/dev/cu.A": ("ok", "A"),
             "/dev/cu.B": "busy",
@@ -865,9 +868,11 @@ class TestRequireBusyBoardHandling(unittest.TestCase):
         with self.assertRaises(discover_mod.DiscoveryError) as ctx:
             discover_mod.require(["B"])
         msg = str(ctx.exception)
-        self.assertIn("board B", msg)
+        self.assertIn("B did not respond", msg)
         self.assertIn("in use by another dhctl process", msg)
+        self.assertIn("may be", msg)
         self.assertNotIn("board A", msg)
+        self.assertNotIn("board B is in use", msg)
 
     def test_require_closes_boards_not_actually_requested(self):
         """require(['B']) must not hand back -- and so must not keep
@@ -881,23 +886,77 @@ class TestRequireBusyBoardHandling(unittest.TestCase):
         self.assertEqual(list(boards), ["B"])
         self.assertIn("/dev/cu.A", closed)
 
+    def test_reviewer_dual_fault_repro_does_not_misattribute(self):
+        """The reviewer's exact repro: board A is genuinely absent (never
+        even enumerated -- find_boards() never reports its tty at all),
+        board B's tty is busy. require(['A']) must say A did not respond,
+        and must NOT claim A is busy, and must NOT present B's tty as if
+        it were confirmed to be A's -- there is no information available
+        that could ever confirm that, since a busy tty is never opened."""
+        boards = discover_mod.BoardMap({}, busy=["/dev/cu.usbmodemB"])
+        with mock.patch.object(discover_mod, "discover", return_value=boards):
+            with self.assertRaises(discover_mod.DiscoveryError) as ctx:
+                discover_mod.require(["A"])
+        msg = str(ctx.exception)
+        self.assertIn("A did not respond", msg)
+        self.assertNotIn("board A is in use by another dhctl process", msg)
+        self.assertIn("cannot be confirmed", msg)
+        # The busy tty is still surfaced as a fact -- just never claimed
+        # to definitely belong to A.
+        self.assertIn("/dev/cu.usbmodemB", msg)
 
-class TestAttributeBusy(unittest.TestCase):
-    """attribute_busy() pairs missing roles with busy ttys in order,
-    consuming what's available and leaving the rest genuinely
-    unaccounted-for (None) -- the one building block require(), doctor,
-    and boards all share for telling "busy" apart from "absent"."""
 
-    def test_pairs_missing_role_with_available_busy_tty(self):
-        result = discover_mod.attribute_busy(["B"], ["/dev/cu.B"])
-        self.assertEqual(result, [("B", "/dev/cu.B")])
+class TestDescribeBusy(unittest.TestCase):
+    """Finding N2-b (reviewer catch): the original attribute_busy() paired
+    missing roles with busy ttys purely by list position -- no actual
+    correlation -- which produced confidently WRONG statements whenever
+    more than one thing was wrong at once (a busy tty attributed to a
+    role that was actually just unplugged, wearing another board's tty as
+    if it were its own). describe_busy() replaces it: it never claims
+    which (if any) missing role a busy tty belongs to -- a locked tty was
+    never opened, so its role is genuinely unknown -- it only ever states
+    the facts it actually has (how many ttys are locked, and which paths)
+    plus an honestly hedged "might be one of the boards asked about"."""
 
-    def test_role_is_none_when_no_busy_tty_is_left_to_attribute(self):
-        result = discover_mod.attribute_busy(["A", "B"], ["/dev/cu.B"])
-        self.assertEqual(result, [("A", "/dev/cu.B"), ("B", None)])
+    def test_empty_busy_list_returns_empty_string(self):
+        self.assertEqual(discover_mod.describe_busy(["B"], []), "")
 
-    def test_no_missing_roles_returns_empty(self):
-        self.assertEqual(discover_mod.attribute_busy([], ["/dev/cu.B"]), [])
+    def test_names_missing_roles_only_as_a_hedge_not_a_claim(self):
+        msg = discover_mod.describe_busy(["B"], ["/dev/cu.B"])
+        self.assertIn("/dev/cu.B", msg)
+        self.assertIn("may be", msg)
+        self.assertIn("cannot be confirmed", msg)
+        # Never a bare, unhedged "board B is ..." assertion.
+        self.assertNotIn("board B is", msg)
+
+    def test_multiple_busy_ttys_are_all_named_with_a_count(self):
+        msg = discover_mod.describe_busy(
+            ["A", "B"], ["/dev/cu.B", "/dev/cu.A"])
+        self.assertIn("2 tty(s)", msg)
+        self.assertIn("/dev/cu.A", msg)
+        self.assertIn("/dev/cu.B", msg)
+
+    def test_no_missing_roles_states_the_fact_without_any_role_hedge(self):
+        """A busy tty found while nothing this caller asked about is
+        actually missing (e.g. some unrelated device) still gets reported
+        as busy, but with nothing to hedge about -- there is no missing
+        role to speculate it might be."""
+        msg = discover_mod.describe_busy([], ["/dev/cu.B"])
+        self.assertIn("/dev/cu.B", msg)
+        self.assertNotIn("may be", msg)
+
+    def test_reviewer_repro_does_not_misattribute_role_to_wrong_tty(self):
+        """The reviewer's exact dual-fault repro: board A is genuinely
+        absent (never even on the bus), board B's tty is busy. The old
+        positional-pairing bug said "board A is in use ... (tty
+        /dev/cu.usbmodemB)" -- wrong twice over. The note must mention
+        the busy tty only as a hedged possibility tied to the missing
+        role(s), never as a specific, confident claim."""
+        msg = discover_mod.describe_busy(["A"], ["/dev/cu.usbmodemB"])
+        self.assertIn("/dev/cu.usbmodemB", msg)
+        self.assertIn("board(s) A", msg)
+        self.assertIn("may be", msg)
+        self.assertNotIn("board A is in use", msg)
 
 
 import dhctl_lib.build as build_mod
@@ -2737,14 +2796,17 @@ class TestDoctorExitContract(unittest.TestCase):
 
 
 class TestDoctorAndBoardsReportBusyDistinctly(unittest.TestCase):
-    """Finding N2: a board discover() couldn't identify because it's
-    locked by another dhctl process is not the same situation as one that
-    never answered at all -- "board B is busy" and "board B is absent" are
-    different problems with different fixes, and doctor/boards must say
-    so distinctly rather than collapsing both into "only board(s) A
-    found"."""
+    """Finding N2, corrected by N2-b (reviewer catch): a busy tty is a
+    fact worth surfacing, but doctor/boards must never claim it belongs
+    to a specific missing role -- a locked tty was never opened, so which
+    role (if any) it is stays genuinely unknown. Both true facts get
+    reported side by side, honestly: "board B did not respond" (role B
+    was not identified) AND "some tty is busy, might be one of the
+    boards above" (a hedge, not an assertion) -- never a single
+    confident "board B is busy" that a locked tty was never actually
+    confirmed to support."""
 
-    def test_doctor_reports_busy_board_as_busy_not_missing(self):
+    def test_doctor_reports_a_busy_tty_as_a_hedged_fact_not_a_role_claim(self):
         a = _FakeCommandsBoard("A", build_id="same")
         boards = discover_mod.BoardMap({"A": a}, busy=["/dev/cu.usbmodemB"])
         with mock.patch.object(commands_mod.shutil, "which",
@@ -2756,23 +2818,30 @@ class TestDoctorAndBoardsReportBusyDistinctly(unittest.TestCase):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 rc = commands_mod.cmd_doctor(argparse.Namespace())
-        # Still not ready -- board B can't actually be driven right now --
-        # but the reason given must be "busy", not "missing".
+        # Still not ready -- something is locked and something didn't
+        # respond -- but neither fact is allowed to overclaim the other.
         self.assertNotEqual(rc, 0)
-        self.assertIn("BUSY", out.getvalue())
-        self.assertIn("board B", out.getvalue())
-        self.assertNotIn("only board(s)", out.getvalue())
+        text = out.getvalue()
+        self.assertIn("BUSY", text)
+        self.assertIn("/dev/cu.usbmodemB", text)
+        self.assertIn("may be", text)
+        self.assertNotIn("board B is in use", text)
+        # B genuinely was not identified -- that fact must still be
+        # reported, not suppressed just because a tty elsewhere is busy.
+        self.assertIn("only board(s)", text)
         self.assertTrue(a.closed)
 
-    def test_boards_reports_busy_board_distinctly_from_absent(self):
+    def test_boards_reports_a_busy_tty_as_a_hedged_fact_not_a_role_claim(self):
         a = _FakeCommandsBoard("A", build_id="same")
         boards = discover_mod.BoardMap({"A": a}, busy=["/dev/cu.usbmodemB"])
         with mock.patch.object(commands_mod, "discover", return_value=boards):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 commands_mod.cmd_boards(argparse.Namespace())
-        self.assertIn("BUSY", out.getvalue())
-        self.assertIn("B", out.getvalue())
+        text = out.getvalue()
+        self.assertIn("BUSY", text)
+        self.assertIn("/dev/cu.usbmodemB", text)
+        self.assertNotIn("board B is in use", text)
         self.assertTrue(a.closed)
 
 
