@@ -11,7 +11,11 @@ build. Check with:
 
     ./scripts/dhctl doctor
 
-`doctor` exits 0 only when the environment can actually run the loop.
+`doctor` exits 0 only when the environment can actually run the loop. It also
+prints a `note` line comparing the boards' running build against what the
+working tree would build right now — informational only, since a stale board
+doesn't block the loop (`flash --board both` fixes it) and never affects the
+exit code.
 
 The control channel that this whole workflow depends on is compiled out of
 release builds. If `doctor` reports that no board answered, the running

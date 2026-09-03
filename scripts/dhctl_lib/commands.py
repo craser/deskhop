@@ -226,6 +226,38 @@ def cmd_doctor(args):
                 print("      mismatched boards produce confusing behavior; flash both")
                 ok = False
 
+            # Informational only (design constraint 1): this answers "are
+            # the boards up to date with the source tree", which is a
+            # DIFFERENT question from "do the two boards agree with each
+            # other" above, and doctor previously answered only the latter
+            # -- two boards that agree with each other but are both several
+            # commits stale still reported ok/ok. During active development
+            # the tree is dirty almost all the time (hence the "-dirty"
+            # suffix in format_build_id()), so a mismatch here would fire
+            # on nearly every run; making it affect `ok`/the exit code would
+            # train a person to ignore doctor's output, which is strictly
+            # worse than not checking at all. Stale firmware also does not
+            # actually block the loop (flash fixes it), unlike every other
+            # condition that sets ok=False in this function. Uses the
+            # `note` prefix -- distinct from ok/WARN/FAIL/BUSY -- so a
+            # reader can tell at a glance this line is not part of the
+            # pass/fail verdict.
+            try:
+                source_id = buildmod.git_build_id()
+            except buildmod.BuildError as exc:
+                # git_build_id() raises BuildError if git itself fails
+                # (Finding, build.py). A broken repo must not turn this
+                # preflight check into a traceback -- doctor is often the
+                # command someone runs when things are already broken.
+                print("note  could not determine the source tree's build id: %s" % exc)
+            else:
+                if ids == {source_id}:
+                    print("note  board build matches source tree (%s)" % source_id)
+                else:
+                    print("note  board build(s) [%s] do not match source tree build %s"
+                          % (", ".join(sorted(ids)), source_id))
+                    print("      flash to update: dhctl flash --board both")
+
         if missing:
             print("WARN  only board(s) %s found; the loop needs both A and B"
                   % (", ".join(sorted(boards)) or "none"))

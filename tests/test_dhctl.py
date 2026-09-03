@@ -2845,5 +2845,93 @@ class TestDoctorAndBoardsReportBusyDistinctly(unittest.TestCase):
         self.assertTrue(a.closed)
 
 
+class TestDoctorSourceTreeComparison(unittest.TestCase):
+    """The gap this covers: doctor previously verified only that the two
+    boards agree WITH EACH OTHER, never that they agree with the SOURCE
+    TREE -- two boards that are both several commits stale but match each
+    other reported ok/ok, which is useless for "am I up to date?". These
+    tests cover the three outcomes: mismatch, match, and git being
+    unavailable. Per design constraint 1, none of the three may affect
+    `ok`/the exit code -- a stale board does not block the loop (`flash`
+    fixes it), and the tree is dirty almost all the time during active
+    development, so making this fail the build would train a person to
+    ignore doctor's output entirely."""
+
+    def test_notes_mismatch_between_boards_and_source_tree(self):
+        """Both boards agree with each other (so the pre-existing
+        cross-board check stays quiet) but disagree with HEAD -- the
+        silent-stale-reads-as-all-clear case the whole feature exists to
+        catch. Must still print both values, name the remedy, and must
+        NOT affect the exit code."""
+        a = _FakeCommandsBoard("A", build_id="stale111")
+        b = _FakeCommandsBoard("B", build_id="stale111")
+        with mock.patch.object(commands_mod.shutil, "which",
+                                return_value="/usr/bin/docker-compose"), \
+             mock.patch.object(commands_mod.subprocess, "run",
+                                return_value=mock.Mock(returncode=0, stdout="")), \
+             mock.patch.object(commands_mod, "discover",
+                                return_value={"A": a, "B": b}), \
+             mock.patch.object(commands_mod.buildmod, "git_build_id",
+                                return_value="fresh999"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = commands_mod.cmd_doctor(argparse.Namespace())
+        text = out.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertIn("note", text)
+        self.assertIn("stale111", text)
+        self.assertIn("fresh999", text)
+        self.assertIn("dhctl flash --board both", text)
+
+    def test_notes_match_between_boards_and_source_tree(self):
+        """Boards and source tree all agree -- the positive confirmation
+        is the whole point for someone asking "am I up to date?", so it
+        must be reported briefly, not just omitted."""
+        a = _FakeCommandsBoard("A", build_id="abc1234")
+        b = _FakeCommandsBoard("B", build_id="abc1234")
+        with mock.patch.object(commands_mod.shutil, "which",
+                                return_value="/usr/bin/docker-compose"), \
+             mock.patch.object(commands_mod.subprocess, "run",
+                                return_value=mock.Mock(returncode=0, stdout="")), \
+             mock.patch.object(commands_mod, "discover",
+                                return_value={"A": a, "B": b}), \
+             mock.patch.object(commands_mod.buildmod, "git_build_id",
+                                return_value="abc1234"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = commands_mod.cmd_doctor(argparse.Namespace())
+        text = out.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertIn("note", text)
+        self.assertIn("abc1234", text)
+        self.assertIn("match", text.lower())
+
+    def test_notes_but_does_not_crash_when_git_is_unavailable(self):
+        """git_build_id() raises BuildError when git itself fails (e.g. no
+        repo, no git binary). doctor must catch that, report that the
+        source build id could not be determined, and carry on -- a broken
+        repo must not turn the preflight into a traceback, and must not
+        affect the exit code either."""
+        a = _FakeCommandsBoard("A", build_id="same")
+        b = _FakeCommandsBoard("B", build_id="same")
+        with mock.patch.object(commands_mod.shutil, "which",
+                                return_value="/usr/bin/docker-compose"), \
+             mock.patch.object(commands_mod.subprocess, "run",
+                                return_value=mock.Mock(returncode=0, stdout="")), \
+             mock.patch.object(commands_mod, "discover",
+                                return_value={"A": a, "B": b}), \
+             mock.patch.object(
+                 commands_mod.buildmod, "git_build_id",
+                 side_effect=commands_mod.buildmod.BuildError(
+                     "could not determine the git build id: boom")):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = commands_mod.cmd_doctor(argparse.Namespace())
+        text = out.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertIn("note", text)
+        self.assertIn("could not determine", text)
+
+
 if __name__ == "__main__":
     unittest.main()
