@@ -1024,6 +1024,46 @@ class TestGitBuildIdErrorHandling(unittest.TestCase):
             with self.assertRaises(BuildError):
                 build_mod.git_build_id()
 
+    def test_missing_git_binary_becomes_build_error(self):
+        """FileNotFoundError (when git binary is not in PATH) must be caught
+        and converted to BuildError, not left unwrapped as a traceback."""
+        def fake_run(cmd, **kwargs):
+            raise FileNotFoundError("git: command not found")
+
+        with mock.patch.object(build_mod.subprocess, "run",
+                                side_effect=fake_run):
+            with self.assertRaises(BuildError):
+                build_mod.git_build_id()
+
+    def test_git_error_messages_are_distinct(self):
+        """Error messages should clearly distinguish between 'git not found'
+        and 'git command failed' so users can diagnose the problem."""
+        def fake_not_found(cmd, **kwargs):
+            raise FileNotFoundError("git: command not found")
+
+        def fake_command_failed(cmd, **kwargs):
+            raise subprocess.CalledProcessError(128, cmd)
+
+        # Test missing git binary error message
+        with mock.patch.object(build_mod.subprocess, "run",
+                                side_effect=fake_not_found):
+            try:
+                build_mod.git_build_id()
+                self.fail("Should have raised BuildError")
+            except BuildError as exc:
+                self.assertIn("not found or not executable", str(exc))
+                self.assertNotIn("could not determine", str(exc))
+
+        # Test git command failure error message
+        with mock.patch.object(build_mod.subprocess, "run",
+                                side_effect=fake_command_failed):
+            try:
+                build_mod.git_build_id()
+                self.fail("Should have raised BuildError")
+            except BuildError as exc:
+                self.assertIn("could not determine", str(exc))
+                self.assertNotIn("not found or not executable", str(exc))
+
 
 from unittest import mock
 

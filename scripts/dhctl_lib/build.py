@@ -46,6 +46,8 @@ def git_build_id():
         ).stdout) > 0
     except subprocess.CalledProcessError as exc:
         raise BuildError("could not determine the git build id: %s" % exc)
+    except OSError as exc:
+        raise BuildError("git binary not found or not executable: %s" % exc)
 
     return format_build_id(sha, dirty)
 
