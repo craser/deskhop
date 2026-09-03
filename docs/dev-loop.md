@@ -144,6 +144,14 @@ exactly the failure `dhctl flash`'s build-id verification exists to catch,
 so reusing one directory by hand defeats that safety check without any
 warning that it happened.
 
+## Why the Loop Is Built This Way
+
+If something here looks more convoluted than it needs to be — the log
+ring's alternation, the discard-don't-truncate rule on over-long control
+lines, the tty lock, the volume-mounted refusal in `flash` — see
+[docs/design-decisions.md](design-decisions.md) before simplifying it. It
+records, for each of those, what breaks if the simpler version ships.
+
 ## A Note on Flash Headroom
 
 Do not use the linker's "FLASH 100%" figure as a headroom signal — a `.pad`
