@@ -29,6 +29,7 @@ import os
 import re
 import threading
 
+from .board import StreamEnded
 from .build import REPO_ROOT
 
 # Categories the firmware understands. "all" is itself a firmware keyword
@@ -134,16 +135,30 @@ def _check_no_shared_tty(boards):
         seen[board.tty] = role
 
 
-def _drain(board, settle):
+def _drain(role, board, settle):
     """Reads and discards whatever is already in flight.
 
     Runs once setup is complete but before recording starts, so replies to
     the "log ... on" commands -- and anything else already buffered from
     before this capture began -- do not leak into the start of the log
     file.
+
+    A board whose stream dies during this brief (~0.3s) window before
+    recording has even begun raises StreamEnded same as one that dies
+    during the recording proper (see Board.read_lines()) -- but unlike
+    that case, nothing here catches it into a CaptureResult, since the
+    per-board results dict doesn't exist yet at this point in capture()
+    (Finding N1). It propagates out of capture() instead; commands.py's
+    cmd_log/cmd_session are what turn it into a clean, non-traceback
+    failure. `role` is folded into the re-raised message only so that
+    failure can still name which board died, since read_lines() itself
+    has no notion of which board it's reading.
     """
-    for _ in board.read_lines(settle):
-        pass
+    try:
+        for _ in board.read_lines(settle, phase="drain"):
+            pass
+    except StreamEnded as exc:
+        raise StreamEnded("board %s: %s" % (role, exc)) from exc
 
 
 class CaptureResult(object):
@@ -248,7 +263,7 @@ def capture(boards, out_dir, categories, duration, echo=False, on_ready=None,
         set_categories(board, categories)
 
     for role, board in sorted(boards.items()):
-        _drain(board, settle)
+        _drain(role, board, settle)
 
     if on_ready is not None:
         on_ready()

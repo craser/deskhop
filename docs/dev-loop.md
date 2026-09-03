@@ -53,6 +53,13 @@ a firmware defect. `dhctl` refuses to start a second capture against a board
 already in use; a person driving `cat` or `screen` by hand is not protected
 and will get corrupted output with no error.
 
+This is enforced per board, not tool-wide: a command aimed at a board that's
+already locked by another `dhctl` invocation is refused (reported as that
+board being busy, distinct from it being absent), but every other command
+against the *other* board keeps working normally. Running `dhctl session` in
+one shell and `dhctl cmd <the other board> ...` in another at the same time
+is an intended, supported workflow, not a race.
+
 If a capture's log contains `LOST: <n> bytes`, the firmware's ring buffer
 overflowed and the capture is incomplete — most likely during a large
 descriptor dump. Treat any such capture as untrustworthy rather than reading

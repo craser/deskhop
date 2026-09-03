@@ -31,7 +31,8 @@ import sys
 from . import build as buildmod
 from . import flash as flashmod
 from . import logcap
-from .discover import DiscoveryError, discover, require
+from .board import StreamEnded
+from .discover import DiscoveryError, attribute_busy, discover, require
 
 
 def build_parser():
@@ -192,7 +193,20 @@ def cmd_doctor(args):
         return 1
 
     try:
-        if not boards:
+        # A role discover() never got to identify is either busy (present,
+        # but locked open by another dhctl process) or genuinely absent
+        # (unplugged, still enumerating, etc.) -- attribute_busy() is what
+        # tells those two apart, as far as this fixed two-board topology
+        # allows (Finding N2). "board B is busy" and "board B is absent"
+        # are different problems with different fixes, so they must not
+        # collapse into one warning.
+        busy = getattr(boards, "busy", [])
+        missing = [r for r in ("A", "B") if r not in boards]
+        attributed = attribute_busy(missing, busy)
+        busy_by_role = {role: tty for role, tty in attributed if tty is not None}
+        still_missing = sorted(role for role, tty in attributed if tty is None)
+
+        if not boards and not busy_by_role:
             print("FAIL  no boards answered whoami")
             print("      Most likely they're still enumerating -- wait a")
             print("      moment and retry. If it persists, check that the")
@@ -205,15 +219,21 @@ def cmd_doctor(args):
             print("ok    board %s  tty=%s  serial=%s  build=%s"
                   % (role, b.tty, b.serial, b.build_id))
 
-        ids = {b.build_id for b in boards.values()}
-        if len(ids) > 1:
-            print("WARN  boards are running different builds: %s" % ", ".join(sorted(ids)))
-            print("      mismatched boards produce confusing behavior; flash both")
+        for role in sorted(busy_by_role):
+            print("BUSY  board %s is in use by another dhctl process; "
+                  "tty=%s" % (role, busy_by_role[role]))
             ok = False
 
-        if len(boards) < 2:
+        if boards:
+            ids = {b.build_id for b in boards.values()}
+            if len(ids) > 1:
+                print("WARN  boards are running different builds: %s" % ", ".join(sorted(ids)))
+                print("      mismatched boards produce confusing behavior; flash both")
+                ok = False
+
+        if still_missing:
             print("WARN  only board(s) %s found; the loop needs both A and B"
-                  % ", ".join(sorted(boards)))
+                  % (", ".join(sorted(boards)) or "none"))
             ok = False
 
         return 0 if ok else 1
@@ -245,7 +265,16 @@ def cmd_boards(args):
         return 1
 
     try:
-        if not boards:
+        # See cmd_doctor's matching comment: a role discover() couldn't
+        # identify is either busy (locked by another dhctl process) or
+        # genuinely absent, and those need to be reported as the distinct
+        # states they are (Finding N2).
+        busy = getattr(boards, "busy", [])
+        missing = [r for r in ("A", "B") if r not in boards]
+        busy_by_role = {role: tty for role, tty in attribute_busy(missing, busy)
+                         if tty is not None}
+
+        if not boards and not busy_by_role:
             print("No boards found.")
             return 1
 
@@ -254,7 +283,11 @@ def cmd_boards(args):
             print("%s  tty=%s  serial=%s  version=%s  build=%s"
                   % (role, b.tty, b.serial, b.version, b.build_id))
 
-        return 0
+        for role in sorted(busy_by_role):
+            print("%s  BUSY (in use by another dhctl process)  tty=%s"
+                  % (role, busy_by_role[role]))
+
+        return 0 if boards else 1
     finally:
         _close_all(boards)
 
@@ -321,8 +354,20 @@ def cmd_log(args):
     try:
         out = logcap.session_dir(args.name)
         selected = {r: boards[r] for r in _roles(args.board)}
-        results = logcap.capture(selected, out, categories, args.duration,
-                                  echo=args.echo)
+        try:
+            results = logcap.capture(selected, out, categories, args.duration,
+                                      echo=args.echo)
+        except (StreamEnded, OSError) as exc:
+            # Finding N1: capture() can raise directly -- before any
+            # CaptureResult even exists to report -- if a board's stream
+            # dies during category setup or the brief pre-recording drain
+            # window, not just during recording itself (which is already
+            # caught inside logcap._pump and reported as a CaptureResult
+            # with .error set). Left uncaught, that's a bare traceback to
+            # the terminal; this tool's whole contract is a status code
+            # and a readable message on every path, never a stack trace.
+            print("LOG CAPTURE FAILED: %s" % exc, file=sys.stderr)
+            return 1
 
         return 0 if _report_capture_results(results) else 1
     finally:
@@ -419,8 +464,16 @@ def cmd_session(args):
             print("READY: perform the physical action now. Capturing for "
                   "%.0fs." % args.duration)
 
-        results = logcap.capture(boards, out, categories, args.duration,
-                                  on_ready=on_ready)
+        try:
+            results = logcap.capture(boards, out, categories, args.duration,
+                                      on_ready=on_ready)
+        except (StreamEnded, OSError) as exc:
+            # Finding N1: see the matching catch in cmd_log -- capture()
+            # can raise before recording even starts, and that must be
+            # reported the same clean way an incomplete capture is,
+            # never as a bare traceback.
+            print("LOG CAPTURE FAILED: %s" % exc, file=sys.stderr)
+            return 1
 
         return 0 if _report_capture_results(results) else 1
     finally:

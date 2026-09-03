@@ -151,7 +151,7 @@ class Board:
             if reply is not None:
                 return reply
 
-    def read_lines(self, timeout):
+    def read_lines(self, timeout, phase="capture"):
         """Yields every line seen within the timeout. Used by log capture.
 
         _next_line() returns None both when the deadline is genuinely
@@ -168,6 +168,14 @@ class Board:
         StreamEnded is raised instead. `_pump` (in logcap.py) already must
         handle an exception raised out of this generator -- that plumbing
         is what turns this into a properly-reported incomplete capture.
+
+        `phase` names, for the StreamEnded message only, which window this
+        call is timing -- the actual recording ("capture", the default) or
+        logcap's pre-recording settle/drain ("drain"). This method has no
+        opinion on which one it's being used for; it only exists so a
+        board that dies during the ~0.3s drain isn't reported as having
+        died during "the capture window" when recording never even started
+        (Finding N1).
         """
         deadline = time.time() + timeout
         while True:
@@ -175,9 +183,9 @@ class Board:
             if line is None:
                 if time.time() < deadline:
                     raise StreamEnded(
-                        "board stream ended before the %.1fs capture "
-                        "window elapsed (board reset or unplugged?)"
-                        % timeout)
+                        "board stream ended before the %.1fs %s window "
+                        "elapsed (board reset or unplugged?)"
+                        % (timeout, phase))
                 return
             yield line
 

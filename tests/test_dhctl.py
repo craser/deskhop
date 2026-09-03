@@ -640,12 +640,17 @@ class TestDiscoverErrorHandling(unittest.TestCase):
 
         self.assertEqual(result, {})
 
-    def test_busy_board_raises_clear_discovery_error_not_silently_skipped(self):
-        """Finding F6: a board whose tty is already locked by another
+    def test_busy_board_is_recorded_not_raised_and_others_still_discovered(self):
+        """Finding N2: a board whose tty is already locked by another
         process is NOT the same situation as an ordinary hotplug race --
         the board really is there, just already open elsewhere. It must
         not be silently folded into "board not found" the way a vanished
-        board is; discover() must surface it as its own clear error."""
+        board is (hence its tty lands on the result's `.busy`, not just
+        dropped) -- but it also must NOT abort discovery for every OTHER
+        board the way it used to (Finding F6's original fix went too far):
+        a board busy for reasons that have nothing to do with a caller's
+        actual request must never keep that caller from finding a
+        perfectly reachable board on a different tty."""
         import dhctl_lib.board as board_mod
 
         orig_find_boards = discover_mod.find_boards
@@ -655,25 +660,58 @@ class TestDiscoverErrorHandling(unittest.TestCase):
         orig_flock = board_mod.fcntl.flock
 
         def fake_flock(fd, op):
-            raise OSError(11, "Resource temporarily unavailable")
+            if fd == 77:
+                raise OSError(11, "Resource temporarily unavailable")
+
+        class FakeOkBoard:
+            def __init__(self, tty, serial):
+                self.tty = tty
+                self.serial = serial
+                self.role = "A"
+
+            def open(self):
+                pass
+
+            def close(self):
+                pass
+
+            def identify(self, timeout=2.0):
+                return True
 
         discover_mod.find_boards = lambda: [
-            {"serial": "S1", "tty": "/dev/cu.usbmodemBUSY"}]
+            {"serial": "S1", "tty": "/dev/cu.usbmodemBUSY"},
+            {"serial": "S2", "tty": "/dev/cu.usbmodemOK"},
+        ]
         board_mod.set_line_settings = lambda tty, baud: None
         board_mod.os.open = lambda path, flags: 77
         board_mod.os.close = lambda fd: None
         board_mod.fcntl.flock = fake_flock
+
+        orig_board_cls = discover_mod.Board
+
+        def fake_board_cls(tty, serial):
+            if tty == "/dev/cu.usbmodemOK":
+                return FakeOkBoard(tty, serial)
+            return orig_board_cls(tty, serial)
+
+        discover_mod.Board = fake_board_cls
         try:
-            with self.assertRaises(discover_mod.DiscoveryError) as ctx:
-                discover_mod.discover()
+            result = discover_mod.discover()
         finally:
             discover_mod.find_boards = orig_find_boards
             board_mod.set_line_settings = orig_set_line_settings
             board_mod.os.open = orig_open
             board_mod.os.close = orig_close
             board_mod.fcntl.flock = orig_flock
+            discover_mod.Board = orig_board_cls
 
-        self.assertIn("already open", str(ctx.exception))
+        # The busy tty never aborted discovery: the other, reachable board
+        # was still found and identified normally.
+        self.assertEqual(set(result.keys()), {"A"})
+        self.assertEqual(result["A"].tty, "/dev/cu.usbmodemOK")
+        # ...but the busy one wasn't silently dropped either -- it's on
+        # .busy, distinctly from a board that simply never answered.
+        self.assertEqual(result.busy, ["/dev/cu.usbmodemBUSY"])
 
     def test_duplicate_role_closes_all_boards_before_raising(self):
         """When two boards both report the same role, every Board already
@@ -750,6 +788,116 @@ class TestDiscoverErrorHandling(unittest.TestCase):
             discover_mod.find_boards = orig_find_boards
 
         self.assertEqual(closed, ["/dev/cu.one"])
+
+
+class TestRequireBusyBoardHandling(unittest.TestCase):
+    """Finding N2: require() must distinguish a REQUESTED role being busy
+    (its own problem, worth a loud failure correctly naming that role)
+    from some OTHER role being busy (none of the caller's business -- must
+    never abort the request). It must also never hand back, and so never
+    keep locked, a board the caller didn't actually ask for -- that's what
+    let a `log --board B` capture make an unrelated `cmd A ...` see board
+    A as busy for the capture's entire duration, even though a B-only
+    capture has no business touching A at all."""
+
+    def _install_fakes(self, candidates):
+        """`candidates` maps tty -> ("ok", role) or "busy". Returns the
+        list every fake Board's close() call appends its tty to."""
+        import dhctl_lib.board as board_mod
+
+        closed = []
+
+        class FakeDiscoverBoard:
+            def __init__(self, tty, serial):
+                self.tty = tty
+                self.serial = serial
+                self.role = None
+                self._outcome = candidates[tty]
+
+            def open(self):
+                if self._outcome == "busy":
+                    raise board_mod.BoardBusyError(
+                        "%s is already open by another process" % self.tty)
+
+            def close(self):
+                closed.append(self.tty)
+
+            def identify(self, timeout=2.0):
+                self.role = self._outcome[1]
+                return True
+
+        orig_board_cls = discover_mod.Board
+        orig_find_boards = discover_mod.find_boards
+        discover_mod.Board = FakeDiscoverBoard
+        discover_mod.find_boards = lambda: [
+            {"serial": "S-" + tty, "tty": tty} for tty in candidates
+        ]
+
+        def restore():
+            discover_mod.Board = orig_board_cls
+            discover_mod.find_boards = orig_find_boards
+
+        self.addCleanup(restore)
+        return closed
+
+    def test_other_boards_busy_state_does_not_fail_an_unrelated_request(self):
+        """Board A is fine; board B is busy. Requesting only A must
+        succeed -- A's own availability is all that matters, and the old
+        abort-on-first-busy-candidate behavior must be gone."""
+        closed = self._install_fakes({
+            "/dev/cu.A": ("ok", "A"),
+            "/dev/cu.B": "busy",
+        })
+        boards = discover_mod.require(["A"])
+        self.assertEqual(list(boards), ["A"])
+        self.assertIn("/dev/cu.B", closed)
+
+    def test_requested_role_busy_fails_naming_the_correct_board(self):
+        """Board A is fine; board B is busy. Requesting B must fail, and
+        the message must name B -- not A, which is what the pre-fix
+        abort-on-first-busy-candidate bug used to misreport (it died on
+        whichever tty it happened to open first, regardless of what was
+        actually requested)."""
+        self._install_fakes({
+            "/dev/cu.A": ("ok", "A"),
+            "/dev/cu.B": "busy",
+        })
+        with self.assertRaises(discover_mod.DiscoveryError) as ctx:
+            discover_mod.require(["B"])
+        msg = str(ctx.exception)
+        self.assertIn("board B", msg)
+        self.assertIn("in use by another dhctl process", msg)
+        self.assertNotIn("board A", msg)
+
+    def test_require_closes_boards_not_actually_requested(self):
+        """require(['B']) must not hand back -- and so must not keep
+        locked -- board A just because discover() happened to find it
+        too."""
+        closed = self._install_fakes({
+            "/dev/cu.A": ("ok", "A"),
+            "/dev/cu.B": ("ok", "B"),
+        })
+        boards = discover_mod.require(["B"])
+        self.assertEqual(list(boards), ["B"])
+        self.assertIn("/dev/cu.A", closed)
+
+
+class TestAttributeBusy(unittest.TestCase):
+    """attribute_busy() pairs missing roles with busy ttys in order,
+    consuming what's available and leaving the rest genuinely
+    unaccounted-for (None) -- the one building block require(), doctor,
+    and boards all share for telling "busy" apart from "absent"."""
+
+    def test_pairs_missing_role_with_available_busy_tty(self):
+        result = discover_mod.attribute_busy(["B"], ["/dev/cu.B"])
+        self.assertEqual(result, [("B", "/dev/cu.B")])
+
+    def test_role_is_none_when_no_busy_tty_is_left_to_attribute(self):
+        result = discover_mod.attribute_busy(["A", "B"], ["/dev/cu.B"])
+        self.assertEqual(result, [("A", "/dev/cu.B"), ("B", None)])
+
+    def test_no_missing_roles_returns_empty(self):
+        self.assertEqual(discover_mod.attribute_busy([], ["/dev/cu.B"]), [])
 
 
 import dhctl_lib.build as build_mod
@@ -1465,7 +1613,7 @@ class FakeLogBoard(Board):
         self._events.append(("cmd", self.role, cmd))
         return Reply(ok=True)
 
-    def read_lines(self, timeout):
+    def read_lines(self, timeout, phase="capture"):
         self._read_lines_calls += 1
         call_index = self._read_lines_calls
         self._events.append(("read_lines_start", self.role, call_index))
@@ -1723,6 +1871,61 @@ class TestCaptureDetectsBoardVanishingMidCapture(unittest.TestCase):
         self.assertFalse(result.is_complete())
         self.assertIsNotNone(result.error)
         self.assertIsNone(result.lost)
+
+
+class TestDrainStreamEndedNamesBoardAndPhase(unittest.TestCase):
+    """Finding N1: a board whose stream dies during logcap's brief
+    (~0.3s) pre-recording drain -- not the recording proper -- raises
+    StreamEnded straight out of capture() itself, since the per-board
+    CaptureResult dict doesn't even exist yet at that point (unlike a
+    death during recording, which _pump already catches into
+    CaptureResult.error; see the test above). That escape is exactly what
+    let a traceback reach the terminal (cmd_log/cmd_session did not used
+    to catch it -- see TestCaptureExceptionSurfacedByCLI for that half).
+
+    This test covers the other half: the message itself. Board.read_lines()
+    is shared by both the drain and the real recording, and used to say
+    "capture window" unconditionally -- misleading here, since recording
+    never even started. It must say "drain", and it must name which board
+    died, which read_lines() alone cannot do (it has no notion of role) --
+    that's _drain()'s job.
+    """
+
+    def test_stream_dying_during_drain_raises_with_board_and_drain_named(self):
+        class _RealReadLinesBoard(Board):
+            def open(self):
+                pass
+
+            def close(self):
+                pass
+
+            def command(self, cmd, timeout=2.0):
+                return Reply(ok=True)
+
+        board = _RealReadLinesBoard(tty="/dev/cu.fakeB", serial="FAKE-B")
+        board.role = "B"
+        board._fd = 99
+
+        def fake_read(fd, n):
+            # Dead from the very first read: the board is gone before the
+            # drain's settle window even has a chance to elapse normally.
+            raise OSError(6, "Device not configured")
+
+        import dhctl_lib.board as board_mod
+        orig_read = board_mod.os.read
+        board_mod.os.read = fake_read
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(logcap_mod.StreamEnded) as ctx:
+                    capture({"B": board}, out_dir=tmp, categories=[],
+                            duration=5.0, settle=0.3)
+        finally:
+            board_mod.os.read = orig_read
+
+        msg = str(ctx.exception)
+        self.assertIn("board B", msg)
+        self.assertIn("drain", msg)
+        self.assertNotIn("capture window", msg)
 
 
 class TestCaptureResultIsComplete(unittest.TestCase):
@@ -2124,6 +2327,86 @@ class TestCaptureResultSurfacedByCLI(unittest.TestCase):
         self.assertNotIn("follow", captured_kwargs)
 
 
+class TestCaptureExceptionSurfacedByCLI(unittest.TestCase):
+    """Finding N1: logcap.capture() can raise StreamEnded (or, defensively,
+    OSError) directly -- before any CaptureResult exists to report -- if a
+    board's stream dies during category setup or the pre-recording drain
+    window (see logcap._drain and TestDrainStreamEndedNamesBoardAndPhase).
+    Neither cmd_log nor cmd_session used to catch that, so it reached the
+    terminal as a raw traceback despite the nonzero exit code already being
+    correct -- this tool's contract is a status code AND a readable
+    message on every path, never a stack trace. Board.close() still being
+    called (via the outer try/finally) matters just as much here as on any
+    other error path.
+    """
+
+    def test_cmd_log_reports_streamended_cleanly_instead_of_raising(self):
+        a = _FakeCommandsBoard("A")
+        with mock.patch.object(commands_mod, "require",
+                                return_value={"A": a}), \
+             mock.patch.object(commands_mod.logcap, "session_dir",
+                                return_value="/tmp/fake-session"), \
+             mock.patch.object(commands_mod.logcap, "capture",
+                                side_effect=commands_mod.StreamEnded(
+                                    "board A: board stream ended before "
+                                    "the 0.3s drain window elapsed")):
+            out = io.StringIO()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                 contextlib.redirect_stderr(err):
+                rc = commands_mod.cmd_log(argparse.Namespace(
+                    board="A", cat="", duration=1.0, name="t", echo=False))
+        self.assertEqual(rc, 1)
+        self.assertIn("board A", err.getvalue())
+        self.assertTrue(a.closed)
+
+    def test_cmd_log_reports_oserror_from_capture_cleanly(self):
+        """Defensive catch: an OSError escaping capture() (e.g. from
+        set_categories()'s board.command() writing to a now-dead fd) must
+        be reported the same clean way, not left to propagate."""
+        a = _FakeCommandsBoard("A")
+        with mock.patch.object(commands_mod, "require",
+                                return_value={"A": a}), \
+             mock.patch.object(commands_mod.logcap, "session_dir",
+                                return_value="/tmp/fake-session"), \
+             mock.patch.object(commands_mod.logcap, "capture",
+                                side_effect=OSError(6, "Device not configured")):
+            out = io.StringIO()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                 contextlib.redirect_stderr(err):
+                rc = commands_mod.cmd_log(argparse.Namespace(
+                    board="A", cat="", duration=1.0, name="t", echo=False))
+        self.assertEqual(rc, 1)
+        self.assertTrue(a.closed)
+
+    def test_cmd_session_reports_streamended_cleanly_instead_of_raising(self):
+        a = _FakeCommandsBoard("A")
+        b = _FakeCommandsBoard("B")
+        with mock.patch.object(commands_mod, "cmd_flash", return_value=0), \
+             mock.patch.object(commands_mod, "require",
+                                return_value={"A": a, "B": b}), \
+             mock.patch.object(commands_mod.logcap, "session_dir",
+                                return_value="/tmp/fake-session"), \
+             mock.patch.object(commands_mod.buildmod, "read_build_id",
+                                return_value="build1"), \
+             mock.patch.object(commands_mod.logcap, "capture",
+                                side_effect=commands_mod.StreamEnded(
+                                    "board B: board stream ended before "
+                                    "the 0.3s drain window elapsed")), \
+             mock.patch("builtins.open", mock.mock_open()):
+            out = io.StringIO()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), \
+                 contextlib.redirect_stderr(err):
+                rc = commands_mod.cmd_session(argparse.Namespace(
+                    name="t", cat="usb,state", duration=5.0))
+        self.assertEqual(rc, 1)
+        self.assertIn("board B", err.getvalue())
+        self.assertTrue(a.closed)
+        self.assertTrue(b.closed)
+
+
 class TestSessionReadyOrdering(unittest.TestCase):
     """Amendment 3: capture() does category setup and stale-buffer drain
     internally, then calls on_ready, then starts recording. cmd_session
@@ -2451,6 +2734,46 @@ class TestDoctorExitContract(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 rc = commands_mod.cmd_doctor(argparse.Namespace())
         self.assertEqual(rc, 0)
+
+
+class TestDoctorAndBoardsReportBusyDistinctly(unittest.TestCase):
+    """Finding N2: a board discover() couldn't identify because it's
+    locked by another dhctl process is not the same situation as one that
+    never answered at all -- "board B is busy" and "board B is absent" are
+    different problems with different fixes, and doctor/boards must say
+    so distinctly rather than collapsing both into "only board(s) A
+    found"."""
+
+    def test_doctor_reports_busy_board_as_busy_not_missing(self):
+        a = _FakeCommandsBoard("A", build_id="same")
+        boards = discover_mod.BoardMap({"A": a}, busy=["/dev/cu.usbmodemB"])
+        with mock.patch.object(commands_mod.shutil, "which",
+                                return_value="/usr/bin/docker-compose"), \
+             mock.patch.object(commands_mod.subprocess, "run",
+                                return_value=mock.Mock(returncode=0, stdout="")), \
+             mock.patch.object(commands_mod, "discover",
+                                return_value=boards):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = commands_mod.cmd_doctor(argparse.Namespace())
+        # Still not ready -- board B can't actually be driven right now --
+        # but the reason given must be "busy", not "missing".
+        self.assertNotEqual(rc, 0)
+        self.assertIn("BUSY", out.getvalue())
+        self.assertIn("board B", out.getvalue())
+        self.assertNotIn("only board(s)", out.getvalue())
+        self.assertTrue(a.closed)
+
+    def test_boards_reports_busy_board_distinctly_from_absent(self):
+        a = _FakeCommandsBoard("A", build_id="same")
+        boards = discover_mod.BoardMap({"A": a}, busy=["/dev/cu.usbmodemB"])
+        with mock.patch.object(commands_mod, "discover", return_value=boards):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                commands_mod.cmd_boards(argparse.Namespace())
+        self.assertIn("BUSY", out.getvalue())
+        self.assertIn("B", out.getvalue())
+        self.assertTrue(a.closed)
 
 
 if __name__ == "__main__":
